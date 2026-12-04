@@ -14,16 +14,6 @@ import { PDFDocument } from 'pdf-lib';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import { motion, AnimatePresence } from 'motion/react';
-import {
-  RecentFolderEntry,
-  MultiTabMessage,
-  getTabIdentity,
-  loadRecentFolders,
-  saveRecentFolder,
-  removeRecentFolder,
-  verifyFolderPermission,
-  createMultiTabChannel,
-} from './folderStore';
 
 const EXTENSIONS = [
   ".pdf", ".dwg", ".dxf", ".xls", ".xlsx", ".csv", ".doc", ".docx",
@@ -274,8 +264,6 @@ type DirectoryIndex = {
   promise: Promise<void>;
   controller: { cancelled: boolean };
   subscribers: Set<(batch: IndexedFile[]) => void>;
-  setPaused: (paused: boolean) => void;
-  setHighPriority: (high: boolean) => void;
 };
 
 const yieldToMain = () => new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -329,24 +317,8 @@ async function fetchFileMetaFast(
   return meta;
 }
 
-// Multi-tab friendly concurrent directory indexer:
-// - Starts at gentle concurrency (6) for background pre-warming so it never starves other tabs
-// - Boosts to 16 workers during active foreground search
-// - Pauses cleanly whenever another tab opens the native OS folder picker
-function createDirectoryIndex(
-  dirHandle: any,
-  options?: { highPriority?: boolean; initiallyPaused?: boolean }
-): DirectoryIndex {
-  let paused = Boolean(options?.initiallyPaused);
-  let highPriority = Boolean(options?.highPriority);
-  const pauseWaiters: (() => void)[] = [];
-
-  const wakePauseWaiters = () => {
-    while (pauseWaiters.length > 0) {
-      pauseWaiters.pop()?.();
-    }
-  };
-
+// Parallel 24-way concurrent directory indexer with live batch streaming & O(1) lookup map
+function createDirectoryIndex(dirHandle: any): DirectoryIndex {
   const index: DirectoryIndex = {
     dirHandle,
     files: [],
@@ -356,17 +328,9 @@ function createDirectoryIndex(
     promise: Promise.resolve(),
     controller: { cancelled: false },
     subscribers: new Set(),
-    setPaused: (nextPaused: boolean) => {
-      paused = nextPaused;
-      if (!paused) wakePauseWaiters();
-    },
-    setHighPriority: (nextHigh: boolean) => {
-      highPriority = nextHigh;
-      if (highPriority) wakeAll();
-    },
   };
 
-  const MAX_WORKERS = 16;
+  const CONCURRENCY = 24;
   const queue: { handle: any; path: string }[] = [{ handle: dirHandle, path: '' }];
   const waiters: (() => void)[] = [];
   let activeWorkers = 0;
@@ -379,32 +343,8 @@ function createDirectoryIndex(
     }
   };
 
-  const waitIfPaused = async () => {
-    while (paused && !index.controller.cancelled) {
-      await new Promise<void>(resolve => pauseWaiters.push(resolve));
-    }
-  };
-
-  const getAllowedWorkers = () => {
-    if (highPriority) {
-      return typeof document !== 'undefined' && document.hidden ? 6 : 16;
-    }
-    return 6;
-  };
-
-  const runWorker = async (workerIdx: number) => {
+  const runWorker = async () => {
     while (!index.controller.cancelled) {
-      if (paused) {
-        await waitIfPaused();
-        if (index.controller.cancelled) return;
-      }
-
-      if (workerIdx >= getAllowedWorkers()) {
-        if (queue.length === 0 && activeWorkers === 0) return;
-        await new Promise<void>(resolve => waiters.push(resolve));
-        continue;
-      }
-
       const task = queue.pop();
       if (!task) {
         if (activeWorkers === 0) return;
@@ -417,10 +357,6 @@ function createDirectoryIndex(
         const batch: IndexedFile[] = [];
         for await (const entry of task.handle.values()) {
           if (index.controller.cancelled) break;
-          if (paused) {
-            await waitIfPaused();
-            if (index.controller.cancelled) break;
-          }
 
           if (entry.kind === 'file') {
             const name: string = entry.name;
@@ -443,8 +379,7 @@ function createDirectoryIndex(
             }
           }
 
-          const yieldBudget = highPriority ? 14 : 8;
-          if (performance.now() - lastYield > yieldBudget) {
+          if (performance.now() - lastYield > 14) {
             lastYield = performance.now();
             await yieldToMain();
           }
@@ -464,13 +399,10 @@ function createDirectoryIndex(
     }
   };
 
-  index.promise = Promise.all(
-    Array.from({ length: MAX_WORKERS }, (_, i) => runWorker(i))
-  ).then(() => {
+  index.promise = Promise.all(Array.from({ length: CONCURRENCY }, () => runWorker())).then(() => {
     if (!index.controller.cancelled) {
       index.isComplete = true;
     }
-    wakePauseWaiters();
     wakeAll();
   });
 
@@ -1344,7 +1276,7 @@ export default function App() {
       }
 
       if (mergedPdf.getPageCount() === 0) {
-         showToast("No printable pages found.", "error");
+         alert("No printable pages found.");
          return;
       }
 
@@ -1367,12 +1299,12 @@ export default function App() {
             iframe.contentWindow?.print();
          } catch(e) {
             console.error(e);
-            showToast("Could not trigger print automatically. Please allow popups or download the file instead.", "error");
+            alert("Could not trigger print automatically. Please allow popups or download the file instead.");
          }
       };
 
     } catch (e) {
-      showToast("Error preparing print job: " + e, "error");
+      alert("Error preparing print job: " + e);
     }
   };
 
@@ -1397,7 +1329,7 @@ export default function App() {
       const blob = new Blob([pdfBytes], { type: 'application/pdf' });
       saveAs(blob, 'Combined_Files.pdf');
     } catch (e) {
-      showToast("Error combining files: " + e, "error");
+      alert("Error combining files: " + e);
     }
   };
 
@@ -1423,7 +1355,7 @@ export default function App() {
       });
       saveAs(content, 'Search_Results.zip');
     } catch (e) {
-      showToast("Error creating zip: " + e, "error");
+      alert("Error creating zip: " + e);
     }
   };
 
@@ -1434,9 +1366,9 @@ export default function App() {
       
       const names = items.map(i => i.file.name).join('\n');
       await navigator.clipboard.writeText(names);
-      showToast("Copied " + items.length + " file names to clipboard!", "success");
+      alert("Copied " + items.length + " file names to clipboard!");
     } catch (e) {
-      showToast("Error copying files: " + e, "error");
+      alert("Error copying files: " + e);
     }
   };
 
@@ -1452,181 +1384,19 @@ export default function App() {
   const dirIndexRef = useRef<DirectoryIndex | null>(null);
   const lastSearchSignatureRef = useRef<string>('');
 
-  // Multi-tab coordination state & refs
-  const tabIdentityRef = useRef<{ tabId: string; pickerId: string } | null>(null);
-  if (!tabIdentityRef.current) {
-    tabIdentityRef.current = getTabIdentity();
-  }
-  const channelRef = useRef<BroadcastChannel | null>(null);
-  const isPickingFolderRef = useRef<boolean>(false);
-  const otherTabPickerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const otherTabPickerOpenRef = useRef<boolean>(false);
-  const prewarmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const [isPickingFolder, setIsPickingFolder] = useState(false);
-  const [recentFolders, setRecentFolders] = useState<RecentFolderEntry[]>([]);
-  const [folderNotice, setFolderNotice] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
-  const [toast, setToast] = useState<{ type: 'info' | 'success' | 'error'; text: string } | null>(null);
-
-  const showToast = useCallback((text: string, type: 'info' | 'success' | 'error' = 'info') => {
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    setToast({ text, type });
-    toastTimerRef.current = setTimeout(() => {
-      setToast(null);
-      toastTimerRef.current = null;
-    }, 4500);
-  }, []);
-
-  const syncIndexPauseState = useCallback(() => {
-    const idx = dirIndexRef.current;
-    if (!idx || idx.isComplete || idx.controller.cancelled) return;
-    const isHiddenIdle = typeof document !== 'undefined' && document.hidden && !isSearchingRef.current;
-    const shouldPause = otherTabPickerOpenRef.current || isPickingFolderRef.current || isHiddenIdle;
-    idx.setPaused(shouldPause);
-  }, []);
-
-  const ensureDirectoryIndex = useCallback(
-    (handle: any, forceRefresh = false, highPriority = false): DirectoryIndex => {
-      if (prewarmTimerRef.current) {
-        clearTimeout(prewarmTimerRef.current);
-        prewarmTimerRef.current = null;
-      }
-      const existing = dirIndexRef.current;
-      if (!forceRefresh && existing && existing.dirHandle === handle && !existing.controller.cancelled) {
-        if (highPriority) existing.setHighPriority(true);
-        syncIndexPauseState();
-        return existing;
-      }
-      if (existing) {
-        existing.controller.cancelled = true;
-        existing.setPaused(false);
-        existing.subscribers.clear();
-      }
-      const isHiddenIdle = typeof document !== 'undefined' && document.hidden && !highPriority;
-      const initiallyPaused =
-        otherTabPickerOpenRef.current || isPickingFolderRef.current || isHiddenIdle;
-      const fresh = createDirectoryIndex(handle, { highPriority, initiallyPaused });
-      dirIndexRef.current = fresh;
-      return fresh;
-    },
-    [syncIndexPauseState]
-  );
-
-  const scheduleBackgroundPrewarm = useCallback(
-    (handle: any) => {
-      if (prewarmTimerRef.current) {
-        clearTimeout(prewarmTimerRef.current);
-      }
-      // Brief settle delay after OS picker closes before gentle background pre-indexing
-      prewarmTimerRef.current = setTimeout(() => {
-        prewarmTimerRef.current = null;
-        ensureDirectoryIndex(handle, true, false);
-      }, 250);
-    },
-    [ensureDirectoryIndex]
-  );
-
-  // Initialize multi-tab channel, load shared recent folders, and handle tab visibility/unload cleanly
-  useEffect(() => {
-    let active = true;
-    const myTabId = tabIdentityRef.current!.tabId;
-
-    loadRecentFolders().then(async (list) => {
-      if (!active) return;
-      setRecentFolders(list);
-
-      // Silently restore this tab's last selected folder after reload if permission is already granted
-      try {
-        const lastKey = sessionStorage.getItem('hookfiles_tab_folder_key');
-        if (lastKey) {
-          const match = list.find((item) => item.key === lastKey);
-          if (match && (await verifyFolderPermission(match.handle, false))) {
-            if (!active) return;
-            setDirHandle(match.handle);
-            scheduleBackgroundPrewarm(match.handle);
-          }
-        }
-      } catch {
-        // Ignore sessionStorage restrictions
-      }
-    });
-
-    const channel = createMultiTabChannel();
-    channelRef.current = channel;
-
-    if (channel) {
-      channel.onmessage = (event: MessageEvent<MultiTabMessage>) => {
-        const msg = event.data;
-        if (!msg || msg.tabId === myTabId) return;
-
-        if (msg.type === 'PICKER_OPENING') {
-          otherTabPickerOpenRef.current = true;
-          syncIndexPauseState();
-          // Safety auto-release in case the other tab closes unexpectedly
-          if (otherTabPickerTimerRef.current) clearTimeout(otherTabPickerTimerRef.current);
-          otherTabPickerTimerRef.current = setTimeout(() => {
-            otherTabPickerOpenRef.current = false;
-            otherTabPickerTimerRef.current = null;
-            syncIndexPauseState();
-          }, 15000);
-        } else if (msg.type === 'PICKER_CLOSED') {
-          otherTabPickerOpenRef.current = false;
-          if (otherTabPickerTimerRef.current) {
-            clearTimeout(otherTabPickerTimerRef.current);
-            otherTabPickerTimerRef.current = null;
-          }
-          syncIndexPauseState();
-        } else if (msg.type === 'FOLDERS_UPDATED') {
-          loadRecentFolders().then((list) => {
-            if (active) setRecentFolders(list);
-          });
-        }
-      };
+  const ensureDirectoryIndex = useCallback((handle: any, forceRefresh = false): DirectoryIndex => {
+    const existing = dirIndexRef.current;
+    if (!forceRefresh && existing && existing.dirHandle === handle && !existing.controller.cancelled) {
+      return existing;
     }
-
-    const handleVisibilityChange = () => {
-      syncIndexPauseState();
-    };
-
-    const handleBeforeUnload = () => {
-      if (isPickingFolderRef.current) {
-        channelRef.current?.postMessage({ type: 'PICKER_CLOSED', tabId: myTabId });
-      }
-      if (dirIndexRef.current) {
-        dirIndexRef.current.controller.cancelled = true;
-        dirIndexRef.current.setPaused(false);
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('beforeunload', handleBeforeUnload);
-
-    return () => {
-      active = false;
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-      if (prewarmTimerRef.current) clearTimeout(prewarmTimerRef.current);
-      if (otherTabPickerTimerRef.current) clearTimeout(otherTabPickerTimerRef.current);
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      if (isPickingFolderRef.current) {
-        channel?.postMessage({ type: 'PICKER_CLOSED', tabId: myTabId });
-      }
-      channel?.close();
-      channelRef.current = null;
-    };
-  }, [syncIndexPauseState, scheduleBackgroundPrewarm]);
-
-  // Keep browser tab title informative when multitasking across multiple tabs
-  useEffect(() => {
-    if (isSearching && dirHandle) {
-      document.title = `Searching /${dirHandle.name} — HookFiles`;
-    } else if (dirHandle) {
-      document.title = `/${dirHandle.name} — HookFiles`;
-    } else {
-      document.title = 'HookFiles — Local Batch File & Drawing Finder';
+    if (existing) {
+      existing.controller.cancelled = true;
+      existing.subscribers.clear();
     }
-  }, [dirHandle, isSearching]);
+    const fresh = createDirectoryIndex(handle);
+    dirIndexRef.current = fresh;
+    return fresh;
+  }, []);
 
   const searchSingleRow = async (rowId: number, newQuery: string) => {
     if (!dirHandle) return;
@@ -1668,7 +1438,7 @@ export default function App() {
       selectedExts
     );
 
-    const index = ensureDirectoryIndex(dirHandle, false, true);
+    const index = ensureDirectoryIndex(dirHandle, false);
     const matchedFiles: IndexedFile[] = [];
     const seenPaths = new Set<string>();
 
@@ -1870,131 +1640,26 @@ export default function App() {
     });
   };
 
-  const activateDirectoryHandle = useCallback(
-    async (handle: any) => {
-      setDirHandle(handle);
-      setFolderNotice(null);
-      lastSearchSignatureRef.current = '';
-
-      // Save to shared IndexedDB store so other open tabs can reuse it in one click
-      const updated = await saveRecentFolder(handle);
-      setRecentFolders(updated);
-      try {
-        if (updated[0]) {
-          sessionStorage.setItem('hookfiles_tab_folder_key', updated[0].key);
-        }
-      } catch {
-        // Ignore sessionStorage restrictions
-      }
-      channelRef.current?.postMessage({
-        type: 'FOLDERS_UPDATED',
-        tabId: tabIdentityRef.current!.tabId,
-      });
-
-      // Gently pre-warm directory index after picker dialog settles
-      scheduleBackgroundPrewarm(handle);
-    },
-    [scheduleBackgroundPrewarm]
-  );
-
-  const handleSelectRecentFolder = async (entry: RecentFolderEntry) => {
-    if (isPickingFolderRef.current) return;
-    setFolderNotice(null);
-    const granted = await verifyFolderPermission(entry.handle, true);
-    if (!granted) {
-      setFolderNotice({
-        type: 'error',
-        text: `Permission was not granted for "/${entry.name}". Please click Choose Folder to re-select it.`,
-      });
-      return;
-    }
-    await activateDirectoryHandle(entry.handle);
-  };
-
-  const handleRemoveRecentFolder = async (e: React.MouseEvent, key: string) => {
-    e.stopPropagation();
-    const updated = await removeRecentFolder(key);
-    setRecentFolders(updated);
-    channelRef.current?.postMessage({
-      type: 'FOLDERS_UPDATED',
-      tabId: tabIdentityRef.current!.tabId,
-    });
-  };
-
   const handleSelectFolder = async () => {
-    // Guard against double-click re-entry while native picker is open
-    if (isPickingFolderRef.current) return;
-
-    if (!('showDirectoryPicker' in window)) {
-      setFolderNotice({
-        type: 'error',
-        text: 'Folder selection requires a Chromium-based browser (Chrome, Edge, Brave, or Opera).',
-      });
-      return;
-    }
-
-    const myTabId = tabIdentityRef.current!.tabId;
-    const myPickerId = tabIdentityRef.current!.pickerId;
-
-    // Synchronously pause background indexing in this tab and all other tabs BEFORE calling showDirectoryPicker
-    // (No awaits before showDirectoryPicker so Chromium transient user activation never expires!)
-    isPickingFolderRef.current = true;
-    setIsPickingFolder(true);
-    setFolderNotice(null);
-    syncIndexPauseState();
-    channelRef.current?.postMessage({
-      type: 'PICKER_OPENING',
-      tabId: myTabId,
-      ts: Date.now(),
-    });
-
     try {
-      const handle = await (window as any).showDirectoryPicker({
-        id: myPickerId,
-        mode: 'read',
-      });
-      await activateDirectoryHandle(handle);
+      if (!('showDirectoryPicker' in window)) {
+        alert('Folder selection is not supported in this browser or requires adjusting your privacy shields. Please use a Chromium-based browser like Chrome, Edge, Brave, or Opera.');
+        return;
+      }
+      const handle = await (window as any).showDirectoryPicker({ mode: 'read' });
+      setDirHandle(handle);
+      lastSearchSignatureRef.current = '';
+      // Pre-warm directory index in background while user prepares their query list
+      ensureDirectoryIndex(handle, true);
     } catch (err: any) {
-      const errName = err?.name || '';
-      const errMsg = String(err?.message || '');
-
-      if (errName === 'AbortError') {
-        if (otherTabPickerOpenRef.current) {
-          setFolderNotice({
-            type: 'info',
-            text: 'Another tab has the folder dialog open. Close it there or pick a recent folder below.',
-          });
-        } else {
-          setFolderNotice({
-            type: 'info',
-            text: 'Folder selection cancelled.',
-          });
-        }
-      } else if (errName === 'InvalidStateError' || errMsg.toLowerCase().includes('already active')) {
-        setFolderNotice({
-          type: 'info',
-          text: 'A folder picker is already open in another tab. Finish it there or click a recent folder below.',
-        });
-      } else if (errName === 'SecurityError') {
-        setFolderNotice({
-          type: 'error',
-          text: 'Folder access is blocked in embedded preview. Click "Open App" to run HookFiles in a dedicated browser tab.',
-        });
+      if (err.name === 'AbortError') {
+        alert('No folder was selected.');
+      } else if (err.name === 'SecurityError') {
+        alert('Security Error: Folder access is blocked in this view. Please click "Open App" (the arrow icon in the top right corner of the preview) to use this application in a new dedicated tab.');
       } else {
-        setFolderNotice({
-          type: 'error',
-          text: `Failed to select folder: ${errMsg || errName}`,
-        });
+        alert(`Failed to select folder: ${err.message || err.name}`);
         console.error(err);
       }
-    } finally {
-      isPickingFolderRef.current = false;
-      setIsPickingFolder(false);
-      channelRef.current?.postMessage({
-        type: 'PICKER_CLOSED',
-        tabId: myTabId,
-      });
-      syncIndexPauseState();
     }
   };
 
@@ -2007,7 +1672,7 @@ export default function App() {
       const newVal = fileNamesText ? fileNamesText + '\n' + splitLines : splitLines;
       changeFileNamesText(newVal);
     } catch (err) {
-      showToast("Unable to read clipboard. Please ensure you have granted permission.", "error");
+      alert("Unable to read clipboard. Please ensure you have granted permission.");
     }
   };
 
@@ -2028,7 +1693,7 @@ export default function App() {
       // Delay revocation to allow the new tab to load the blob
       setTimeout(() => URL.revokeObjectURL(url), 15000);
     } catch (error) {
-      showToast("Failed to open file. Permissions may have been revoked.", "error");
+      alert("Failed to open file. Permissions may have been revoked.");
       console.error(error);
     }
   };
@@ -2046,7 +1711,7 @@ export default function App() {
       const url = URL.createObjectURL(file);
       setPreviewModal({url: url + urlSuffix, file, quickPreview});
     } catch (error) {
-      showToast("Failed to preview file.", "error");
+      alert("Failed to preview file.");
     }
   };
 
@@ -2057,13 +1722,13 @@ export default function App() {
       return;
     }
     if (!dirHandle) {
-      setFolderNotice({ type: 'error', text: 'Please select a folder to search in.' });
+      alert("Please select a folder to search in.");
       return;
     }
 
     const lines = fileNamesText.split('\n').map(l => l.trim()).filter(Boolean);
     if (lines.length === 0) {
-      showToast("Please enter at least one file name to search.", "info");
+      alert("Please enter at least one file name to search.");
       return;
     }
 
@@ -2096,8 +1761,8 @@ export default function App() {
 
     const originalQueries = [...lines];
     // Re-index if repeating the exact same search (picks up newly added files on disk);
-    // otherwise reuse the hot pre-warmed / cached parallel directory index at high priority.
-    const index = ensureDirectoryIndex(dirHandle, isRepeatSameSearch, true);
+    // otherwise reuse the hot pre-warmed / cached parallel directory index for instant lookups.
+    const index = ensureDirectoryIndex(dirHandle, isRepeatSameSearch);
 
     // Batched UI state updater (flushes at most every ~40ms to prevent React re-render thrashing)
     const pendingRowUpdates = new Map<
@@ -2334,7 +1999,6 @@ export default function App() {
     cancelAnimationFrame(rafRef.current);
     updateTimer();
     setIsSearching(false);
-    syncIndexPauseState();
   };
 
   const cycleFilter = (e: React.MouseEvent) => {
@@ -2597,15 +2261,10 @@ export default function App() {
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                   <button
                     onClick={handleSelectFolder}
-                    disabled={isPickingFolder}
-                    className={`${getStyles(theme, 'btn')} h-10 px-4 inline-flex items-center justify-center gap-2 text-sm font-medium whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-wait`}
+                    className={`${getStyles(theme, 'btn')} h-10 px-4 inline-flex items-center justify-center gap-2 text-sm font-medium whitespace-nowrap shrink-0`}
                   >
-                    {isPickingFolder ? (
-                      <Loader2 size={16} className="animate-spin" />
-                    ) : (
-                      <FolderOpen size={17} />
-                    )}
-                    <span>{isPickingFolder ? 'Opening...' : 'Choose Folder'}</span>
+                    <FolderOpen size={17} />
+                    <span>Choose Folder</span>
                   </button>
 
                   <div
@@ -2655,91 +2314,6 @@ export default function App() {
                     )}
                   </div>
                 </div>
-
-                {/* Non-blocking inline picker notice (never freezes other tabs) */}
-                <AnimatePresence>
-                  {folderNotice && (
-                    <motion.div
-                      initial={{ opacity: 0, y: -4 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -4 }}
-                      transition={{ duration: 0.15 }}
-                      className={`flex items-start justify-between gap-3 px-3 py-2 rounded-lg border text-xs leading-relaxed ${
-                        folderNotice.type === 'error'
-                          ? theme === 'neon'
-                            ? 'bg-rose-950/40 border-rose-400/35 text-rose-200'
-                            : theme === 'dark'
-                            ? 'bg-rose-500/10 border-rose-500/25 text-rose-300'
-                            : 'bg-rose-50 border-rose-200 text-rose-700'
-                          : theme === 'neon'
-                          ? 'bg-cyan-950/40 border-cyan-400/25 text-cyan-200'
-                          : theme === 'dark'
-                          ? 'bg-white/[0.04] border-white/[0.08] text-zinc-300'
-                          : 'bg-slate-50 border-slate-200 text-slate-600'
-                      }`}
-                    >
-                      <span>{folderNotice.text}</span>
-                      <button
-                        onClick={() => setFolderNotice(null)}
-                        aria-label="Dismiss notice"
-                        className="shrink-0 opacity-60 hover:opacity-100 mt-0.5"
-                      >
-                        <X size={13} />
-                      </button>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-
-                {/* Cross-tab Recent Folders quick selector (1-click instant reuse without OS dialog contention) */}
-                {recentFolders.length > 0 && (
-                  <div className="space-y-1.5 pt-0.5">
-                    <span className={`block text-[11px] font-medium ${getStyles(theme, 'textMuted')}`}>
-                      Recent folders (instant switch across tabs)
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {recentFolders.map((entry) => {
-                        const isActive = dirHandle && dirHandle.name === entry.name;
-                        return (
-                          <div
-                            key={entry.key}
-                            className={`group inline-flex items-center rounded-lg border text-xs font-mono transition-colors ${
-                              isActive
-                                ? theme === 'neon'
-                                  ? 'bg-cyan-400/15 border-cyan-400/50 text-cyan-200'
-                                  : theme === 'dark'
-                                  ? 'bg-[#e0b84c]/15 border-[#e0b84c]/40 text-[#e0b84c]'
-                                  : 'bg-slate-900 text-white border-slate-900'
-                                : theme === 'neon'
-                                ? 'bg-[#05080f] border-cyan-400/20 text-cyan-200/75 hover:border-cyan-300/60 hover:text-cyan-100'
-                                : theme === 'dark'
-                                ? 'bg-white/[0.03] border-white/[0.08] text-zinc-300 hover:bg-white/[0.07]'
-                                : 'bg-slate-50 border-slate-200/90 text-slate-700 hover:bg-slate-100'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => handleSelectRecentFolder(entry)}
-                              className="px-2.5 py-1 inline-flex items-center gap-1.5 max-w-[180px] truncate whitespace-nowrap"
-                              title={`Use /${entry.name} in this tab`}
-                            >
-                              <FolderOpen size={12} className="shrink-0 opacity-75" />
-                              <span className="truncate">/{entry.name}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => handleRemoveRecentFolder(e, entry.key)}
-                              title={`Remove /${entry.name} from recent list`}
-                              aria-label={`Remove ${entry.name}`}
-                              className="pr-2 pl-0.5 py-1 opacity-40 hover:opacity-100 transition-opacity shrink-0"
-                            >
-                              <X size={11} />
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
               </div>
 
               {/* Step 03: Refine Extensions */}
@@ -3549,53 +3123,6 @@ export default function App() {
                 </div>
               </div>
             </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Non-blocking Toast Notification (never freezes other tabs) */}
-      <AnimatePresence>
-        {toast && (
-          <motion.div
-            initial={{ opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 12 }}
-            transition={{ duration: 0.16 }}
-            role="status"
-            aria-live="polite"
-            className="fixed bottom-5 right-5 z-50 max-w-md"
-          >
-            <div
-              className={`flex items-center gap-3 px-4 py-3 rounded-xl border shadow-lg text-xs font-medium backdrop-blur-md ${
-                toast.type === 'error'
-                  ? theme === 'neon'
-                    ? 'bg-[#0a101d]/95 border-rose-400/50 text-rose-200'
-                    : theme === 'dark'
-                    ? 'bg-[#171216]/95 border-rose-500/35 text-rose-200'
-                    : 'bg-white border-rose-200 text-rose-700'
-                  : toast.type === 'success'
-                  ? theme === 'neon'
-                    ? 'bg-[#0a101d]/95 border-emerald-400/50 text-emerald-200'
-                    : theme === 'dark'
-                    ? 'bg-[#121a16]/95 border-emerald-500/35 text-emerald-200'
-                    : 'bg-white border-emerald-200 text-emerald-700'
-                  : theme === 'neon'
-                  ? 'bg-[#0a101d]/95 border-cyan-400/40 text-cyan-100'
-                  : theme === 'dark'
-                  ? 'bg-[#141821]/95 border-white/15 text-zinc-100'
-                  : 'bg-slate-900 border-slate-800 text-white'
-              }`}
-            >
-              <span className="leading-relaxed">{toast.text}</span>
-              <button
-                type="button"
-                onClick={() => setToast(null)}
-                aria-label="Dismiss notification"
-                className="shrink-0 opacity-65 hover:opacity-100 transition-opacity"
-              >
-                <X size={14} />
-              </button>
-            </div>
           </motion.div>
         )}
       </AnimatePresence>
