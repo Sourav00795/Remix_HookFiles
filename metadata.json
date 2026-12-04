@@ -1,0 +1,8 @@
+{
+  "name": "Remix HookFiles",
+  "description": "Fast, private local batch file finder, CAD & PDF drawing packager, and duplicate resolver.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
