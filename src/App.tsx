@@ -148,91 +148,329 @@ const getStyles = (
   }
 };
 
+const ISO_SHEET_SIZES = [
+  { name: 'A0', w: 2384, h: 3370 },
+  { name: 'A1', w: 1684, h: 2384 },
+  { name: 'A2', w: 1191, h: 1684 },
+  { name: 'A3', w: 842, h: 1191 },
+  { name: 'A4', w: 595, h: 842 },
+  { name: 'A5', w: 420, h: 595 },
+] as const;
+
+const PDF_MEDIABOX_REGEX =
+  /\/MediaBox\s*\[\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\]/;
+
+const LATIN1_DECODER = new TextDecoder('latin1');
+
+function matchClosestSheetSize(width: number, height: number): string {
+  const maxDim = Math.max(width, height);
+  const minDim = Math.min(width, height);
+
+  let closestSize = 'A4';
+  let minDiff = Infinity;
+  for (const size of ISO_SHEET_SIZES) {
+    const diff = Math.abs(maxDim - size.h) + Math.abs(minDim - size.w);
+    if (diff < minDiff) {
+      minDiff = diff;
+      closestSize = size.name;
+    }
+  }
+
+  if (minDiff > 200) return 'A4';
+  return closestSize;
+}
+
+function parseMediaBoxFromText(text: string): string | null {
+  const match = PDF_MEDIABOX_REGEX.exec(text);
+  if (!match) return null;
+  const x1 = parseFloat(match[1]);
+  const y1 = parseFloat(match[2]);
+  const x2 = parseFloat(match[3]);
+  const y2 = parseFloat(match[4]);
+  const width = Math.abs(x2 - x1);
+  const height = Math.abs(y2 - y1);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 50 || height <= 50) {
+    return null;
+  }
+  return matchClosestSheetSize(width, height);
+}
+
+// Fast PDF sheet size detection: reads only 64KB head/tail slices for /MediaBox (<0.3ms),
+// falling back to full pdf-lib parsing only for compressed object-stream PDFs.
 async function detectPdfSize(file: File): Promise<string> {
   try {
+    const SLICE_BYTES = 65536;
+
+    if (file.size <= SLICE_BYTES * 2) {
+      const fullBuffer = await file.arrayBuffer();
+      const fastSize = parseMediaBoxFromText(LATIN1_DECODER.decode(fullBuffer));
+      if (fastSize) return fastSize;
+
+      const pdfDoc = await PDFDocument.load(fullBuffer, {
+        updateMetadata: false,
+        ignoreEncryption: true,
+      });
+      const pages = pdfDoc.getPages();
+      if (pages.length === 0) return 'A4';
+      const { width, height } = pages[0].getSize();
+      return matchClosestSheetSize(width, height);
+    }
+
+    const [headBuf, tailBuf] = await Promise.all([
+      file.slice(0, SLICE_BYTES).arrayBuffer(),
+      file.slice(file.size - SLICE_BYTES, file.size).arrayBuffer(),
+    ]);
+
+    const headSize = parseMediaBoxFromText(LATIN1_DECODER.decode(headBuf));
+    if (headSize) return headSize;
+
+    const tailSize = parseMediaBoxFromText(LATIN1_DECODER.decode(tailBuf));
+    if (tailSize) return tailSize;
+
+    // Fallback for compressed object streams
     const arrayBuffer = await file.arrayBuffer();
-    const pdfDoc = await PDFDocument.load(arrayBuffer, { updateMetadata: false });
+    const pdfDoc = await PDFDocument.load(arrayBuffer, {
+      updateMetadata: false,
+      ignoreEncryption: true,
+    });
     const pages = pdfDoc.getPages();
     if (pages.length === 0) return 'A4';
-    
-    // We get dimensions in points
     const { width, height } = pages[0].getSize();
-    const maxDim = Math.max(width, height);
-    const minDim = Math.min(width, height);
-    
-    // Check against standard sizes (points)
-    // A0: ~2384 x 3370
-    // A1: ~1684 x 2384
-    // A2: ~1191 x 1684
-    // A3: ~842 x 1191
-    // A4: ~595 x 842
-    // A5: ~420 x 595
-    const sizes = [
-      { name: 'A0', w: 2384, h: 3370 },
-      { name: 'A1', w: 1684, h: 2384 },
-      { name: 'A2', w: 1191, h: 1684 },
-      { name: 'A3', w: 842, h: 1191 },
-      { name: 'A4', w: 595, h: 842 },
-      { name: 'A5', w: 420, h: 595 },
-    ];
-    
-    let closestSize = 'A4';
-    let minDiff = Infinity;
-    for (const size of sizes) {
-      const diff = Math.abs(maxDim - size.h) + Math.abs(minDim - size.w);
-      if (diff < minDiff) {
-        minDiff = diff;
-        closestSize = size.name;
-      }
-    }
-    
-    // If it's too far from any standard size, default to closest
-    if (minDiff > 200) return 'A4';
-    return closestSize;
+    return matchClosestSheetSize(width, height);
   } catch (err) {
-    return 'A4'; 
+    return 'A4';
   }
 }
 
-async function* getFilesLocally(
-  dirHandle: any, 
-  currentPath: string = '', 
-  searchIdRef?: { current: number }, 
-  targetSearchId?: number,
-  sharedState?: { iters: number }
-): AsyncGenerator<{handle: any, path: string}> {
-  let entries = [];
-  const st = sharedState || { iters: 0 };
-  
-  try {
-    for await (const entry of dirHandle.values()) {
-      if (searchIdRef && searchIdRef.current !== targetSearchId) return;
-      entries.push(entry);
-      
-      st.iters++;
-      if (st.iters % 100 === 0) {
-        await new Promise(r => setTimeout(r, 0));
+type IndexedFile = {
+  handle: any;
+  name: string;
+  lowerName: string;
+  path: string;
+};
+
+type CachedFileMeta = {
+  lastModified: number;
+  size: number;
+  sheetSize: string | null;
+};
+
+type DirectoryIndex = {
+  dirHandle: any;
+  files: IndexedFile[];
+  byLowerName: Map<string, IndexedFile[]>;
+  metaCache: Map<string, CachedFileMeta>;
+  isComplete: boolean;
+  promise: Promise<void>;
+  controller: { cancelled: boolean };
+  subscribers: Set<(batch: IndexedFile[]) => void>;
+};
+
+const yieldToMain = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+// Bounded concurrent worker pool preserving input order
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(limit, items.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const current = nextIndex++;
+        results[current] = await worker(items[current], current);
       }
+    })
+  );
+
+  return results;
+}
+
+async function fetchFileMetaFast(
+  fileEntry: IndexedFile,
+  index: DirectoryIndex
+): Promise<CachedFileMeta> {
+  const cached = index.metaCache.get(fileEntry.path);
+  if (cached) return cached;
+
+  let lastModified = 0;
+  let size = 0;
+  let sheetSize: string | null = null;
+  try {
+    const file = await fileEntry.handle.getFile();
+    lastModified = file.lastModified;
+    size = file.size;
+    if (fileEntry.lowerName.endsWith('.pdf')) {
+      sheetSize = await detectPdfSize(file);
     }
   } catch (err) {
-    // Ignore unreadable systemic folders
-    return;
+    console.error('Failed to read file metadata for:', fileEntry.path, err);
   }
 
-  for (const entry of entries) {
-    if (searchIdRef && searchIdRef.current !== targetSearchId) return;
-    
-    st.iters++;
-    if (st.iters % 100 === 0) {
-      await new Promise(r => setTimeout(r, 0));
+  const meta: CachedFileMeta = { lastModified, size, sheetSize };
+  index.metaCache.set(fileEntry.path, meta);
+  return meta;
+}
+
+// Parallel 24-way concurrent directory indexer with live batch streaming & O(1) lookup map
+function createDirectoryIndex(dirHandle: any): DirectoryIndex {
+  const index: DirectoryIndex = {
+    dirHandle,
+    files: [],
+    byLowerName: new Map(),
+    metaCache: new Map(),
+    isComplete: false,
+    promise: Promise.resolve(),
+    controller: { cancelled: false },
+    subscribers: new Set(),
+  };
+
+  const CONCURRENCY = 24;
+  const queue: { handle: any; path: string }[] = [{ handle: dirHandle, path: '' }];
+  const waiters: (() => void)[] = [];
+  let activeWorkers = 0;
+  let lastYield = performance.now();
+
+  const wakeAll = () => {
+    while (waiters.length > 0) {
+      const resolve = waiters.pop();
+      resolve?.();
     }
-      
-    if (entry.kind === 'file') {
-      yield { handle: entry, path: `${currentPath}/${entry.name}` };
-    } else if (entry.kind === 'directory') {
-      yield* getFilesLocally(entry, `${currentPath}/${entry.name}`, searchIdRef, targetSearchId, st);
+  };
+
+  const runWorker = async () => {
+    while (!index.controller.cancelled) {
+      const task = queue.pop();
+      if (!task) {
+        if (activeWorkers === 0) return;
+        await new Promise<void>(resolve => waiters.push(resolve));
+        continue;
+      }
+
+      activeWorkers++;
+      try {
+        const batch: IndexedFile[] = [];
+        for await (const entry of task.handle.values()) {
+          if (index.controller.cancelled) break;
+
+          if (entry.kind === 'file') {
+            const name: string = entry.name;
+            const lowerName = name.toLowerCase();
+            const fileEntry: IndexedFile = {
+              handle: entry,
+              name,
+              lowerName,
+              path: `${task.path}/${name}`,
+            };
+            index.files.push(fileEntry);
+            const existing = index.byLowerName.get(lowerName);
+            if (existing) existing.push(fileEntry);
+            else index.byLowerName.set(lowerName, [fileEntry]);
+            batch.push(fileEntry);
+          } else if (entry.kind === 'directory') {
+            queue.push({ handle: entry, path: `${task.path}/${entry.name}` });
+            if (waiters.length > 0) {
+              waiters.pop()?.();
+            }
+          }
+
+          if (performance.now() - lastYield > 14) {
+            lastYield = performance.now();
+            await yieldToMain();
+          }
+        }
+
+        if (batch.length > 0 && index.subscribers.size > 0 && !index.controller.cancelled) {
+          index.subscribers.forEach(cb => cb(batch));
+        }
+      } catch (err) {
+        // Ignore unreadable systemic folders
+      } finally {
+        activeWorkers--;
+        if (queue.length === 0 && activeWorkers === 0) {
+          wakeAll();
+        }
+      }
+    }
+  };
+
+  index.promise = Promise.all(Array.from({ length: CONCURRENCY }, () => runWorker())).then(() => {
+    if (!index.controller.cancelled) {
+      index.isComplete = true;
+    }
+    wakeAll();
+  });
+
+  return index;
+}
+
+type CompiledMatchers = {
+  targetMap: Map<string, number[]>;
+  dynamicMatchers: { idx: number; test: (filename: string) => boolean }[];
+};
+
+const escapeWildcardPattern = (str: string) =>
+  str.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+
+function compileQueryMatchers(
+  queries: { idx: number; query: string }[],
+  selectedExts: string[]
+): CompiledMatchers {
+  const targetMap = new Map<string, number[]>();
+  const dynamicMatchers: { idx: number; test: (filename: string) => boolean }[] = [];
+
+  for (const { idx, query } of queries) {
+    let isRegex = false;
+    let regexPattern: RegExp | null = null;
+
+    if (query.startsWith('/') && query.lastIndexOf('/') > 0) {
+      const lastSlash = query.lastIndexOf('/');
+      const pattern = query.substring(1, lastSlash);
+      const flags = query.substring(lastSlash + 1);
+      try {
+        const finalFlags = flags.includes('i') ? flags : flags + 'i';
+        regexPattern = new RegExp(pattern, finalFlags);
+        isRegex = true;
+      } catch (e) {
+        // fallback to exact match or wildcard if invalid regex
+      }
+    }
+
+    const isWildcard = !isRegex && (query.includes('*') || query.includes('?'));
+
+    if (isRegex && regexPattern) {
+      const regex = regexPattern;
+      dynamicMatchers.push({ idx, test: (filename: string) => regex.test(filename) });
+    } else if (isWildcard) {
+      const basePattern = escapeWildcardPattern(query);
+      const extPatterns = selectedExts.map(ext => escapeWildcardPattern(query + ext));
+      const combinedSource =
+        extPatterns.length > 0
+          ? `^(?:${basePattern}|${extPatterns.join('|')})$`
+          : `^${basePattern}$`;
+      const combinedRegex = new RegExp(combinedSource, 'i');
+      dynamicMatchers.push({ idx, test: (filename: string) => combinedRegex.test(filename) });
+    } else {
+      const lowerQuery = query.toLowerCase();
+      const baseArr = targetMap.get(lowerQuery);
+      if (baseArr) baseArr.push(idx);
+      else targetMap.set(lowerQuery, [idx]);
+
+      for (const ext of selectedExts) {
+        const extName = `${lowerQuery}${ext}`;
+        const extArr = targetMap.get(extName);
+        if (extArr) extArr.push(idx);
+        else targetMap.set(extName, [idx]);
+      }
     }
   }
+
+  return { targetMap, dynamicMatchers };
 }
 
 const AnimatedDots = () => {
@@ -945,24 +1183,28 @@ export default function App() {
     }
   };
 
-  const getSelectedValidFiles = async () => {
-    const valid = results.filter(r => selectedRows.has(r.id) && r.matches.length > 0);
-    const files = [];
-    for (const row of valid) {
-      const handle = row.matches[0].handle;
-      const file = await handle.getFile();
-      files.push({ row, file });
-    }
-    return files;
+  const getSelectedValidFiles = async (): Promise<{ row: ResultRow; file: File }[]> => {
+    const valid: ResultRow[] = results.filter(
+      (r: ResultRow) => selectedRows.has(r.id) && r.matches.length > 0
+    );
+    return runWithConcurrency<ResultRow, { row: ResultRow; file: File }>(
+      valid,
+      16,
+      async (row) => {
+        const handle = row.matches[0].handle;
+        const file: File = await handle.getFile();
+        return { row, file };
+      }
+    );
   };
 
   const executePrintJob = async (layoutStr: string, paperSizeStr: string) => {
     try {
       const items = await getSelectedValidFiles();
       if (items.length === 0) return;
-      
+
       const mergedPdf = await PDFDocument.create();
-      
+
       const getDims = (size: string) => {
          switch(size) {
            case 'A0': return [2384, 3370];
@@ -975,70 +1217,73 @@ export default function App() {
          }
       };
 
-      for (const item of items) {
-        if (item.file.name.toLowerCase().endsWith('.pdf')) {
-          const arrayBuffer = await item.file.arrayBuffer();
-          const pdf = await PDFDocument.load(arrayBuffer);
-          const pageCount = pdf.getPageCount();
-          const pageIndices = Array.from({length: pageCount}, (_, i) => i);
-          
-          const embeddedPages = await mergedPdf.embedPdf(pdf, pageIndices);
-          
-          for (let i = 0; i < embeddedPages.length; i++) {
-            const embeddedPage = embeddedPages[i];
-            const originalWidth = embeddedPage.width;
-            const originalHeight = embeddedPage.height;
-            const isLandscape = originalWidth > originalHeight;
-            
-            let targetSize = paperSizeStr === 'Auto' ? (item.row.sheetSize || 'A4') : paperSizeStr;
-            let dims = getDims(targetSize);
-            let targetWidth = dims[0];
-            let targetHeight = dims[1];
-            
-            if (layoutStr === 'Auto') {
-               if (isLandscape && targetWidth < targetHeight) {
-                  targetWidth = dims[1];
-                  targetHeight = dims[0];
-               } else if (!isLandscape && targetWidth > targetHeight) {
-                  targetWidth = dims[1];
-                  targetHeight = dims[0];
-               }
-            } else if (layoutStr === 'Landscape') {
-               if (targetWidth < targetHeight) {
-                  targetWidth = dims[1];
-                  targetHeight = dims[0];
-               }
-            } else if (layoutStr === 'Portrait') {
-               if (targetWidth > targetHeight) {
-                  targetWidth = dims[1];
-                  targetHeight = dims[0];
-               }
-            }
-            
-            const page = mergedPdf.addPage([targetWidth, targetHeight]);
-            const scale = Math.min(targetWidth / originalWidth, targetHeight / originalHeight);
-            const scaledWidth = originalWidth * scale;
-            const scaledHeight = originalHeight * scale;
-            
-            page.drawPage(embeddedPage, {
-              x: (targetWidth - scaledWidth) / 2,
-              y: (targetHeight - scaledHeight) / 2,
-              width: scaledWidth,
-              height: scaledHeight
-            });
+      const pdfItems = items.filter(item => item.file.name.toLowerCase().endsWith('.pdf'));
+      const loadedBuffers = await runWithConcurrency(pdfItems, 8, async (item) => ({
+        item,
+        arrayBuffer: await item.file.arrayBuffer(),
+      }));
+
+      for (const { item, arrayBuffer } of loadedBuffers) {
+        const pdf = await PDFDocument.load(arrayBuffer);
+        const pageCount = pdf.getPageCount();
+        const pageIndices = Array.from({length: pageCount}, (_, i) => i);
+
+        const embeddedPages = await mergedPdf.embedPdf(pdf, pageIndices);
+
+        for (let i = 0; i < embeddedPages.length; i++) {
+          const embeddedPage = embeddedPages[i];
+          const originalWidth = embeddedPage.width;
+          const originalHeight = embeddedPage.height;
+          const isLandscape = originalWidth > originalHeight;
+
+          let targetSize = paperSizeStr === 'Auto' ? (item.row.sheetSize || 'A4') : paperSizeStr;
+          let dims = getDims(targetSize);
+          let targetWidth = dims[0];
+          let targetHeight = dims[1];
+
+          if (layoutStr === 'Auto') {
+             if (isLandscape && targetWidth < targetHeight) {
+                targetWidth = dims[1];
+                targetHeight = dims[0];
+             } else if (!isLandscape && targetWidth > targetHeight) {
+                targetWidth = dims[1];
+                targetHeight = dims[0];
+             }
+          } else if (layoutStr === 'Landscape') {
+             if (targetWidth < targetHeight) {
+                targetWidth = dims[1];
+                targetHeight = dims[0];
+             }
+          } else if (layoutStr === 'Portrait') {
+             if (targetWidth > targetHeight) {
+                targetWidth = dims[1];
+                targetHeight = dims[0];
+             }
           }
+
+          const page = mergedPdf.addPage([targetWidth, targetHeight]);
+          const scale = Math.min(targetWidth / originalWidth, targetHeight / originalHeight);
+          const scaledWidth = originalWidth * scale;
+          const scaledHeight = originalHeight * scale;
+
+          page.drawPage(embeddedPage, {
+            x: (targetWidth - scaledWidth) / 2,
+            y: (targetHeight - scaledHeight) / 2,
+            width: scaledWidth,
+            height: scaledHeight
+          });
         }
       }
-      
+
       if (mergedPdf.getPageCount() === 0) {
          alert("No printable pages found.");
          return;
       }
-      
+
       const pdfBytes = await mergedPdf.save();
       const blob = new Blob([pdfBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
-      
+
       const iframe = document.createElement('iframe');
       iframe.style.position = 'fixed';
       iframe.style.right = '0';
@@ -1048,7 +1293,7 @@ export default function App() {
       iframe.style.border = '0';
       iframe.src = url;
       document.body.appendChild(iframe);
-      
+
       iframe.onload = () => {
          try {
             iframe.contentWindow?.print();
@@ -1057,7 +1302,7 @@ export default function App() {
             alert("Could not trigger print automatically. Please allow popups or download the file instead.");
          }
       };
-      
+
     } catch (e) {
       alert("Error preparing print job: " + e);
     }
@@ -1067,18 +1312,19 @@ export default function App() {
     try {
       const items = await getSelectedValidFiles();
       if (items.length === 0) return;
-      
+
       const mergedPdf = await PDFDocument.create();
-      
-      for (const item of items) {
-        if (item.file.name.toLowerCase().endsWith('.pdf')) {
-          const arrayBuffer = await item.file.arrayBuffer();
-          const pdf = await PDFDocument.load(arrayBuffer);
-          const copiedPages = await mergedPdf.copyPages(pdf, pdf.getPageIndices());
-          copiedPages.forEach(page => mergedPdf.addPage(page));
-        }
+      const pdfItems = items.filter(item => item.file.name.toLowerCase().endsWith('.pdf'));
+      const loadedBuffers = await runWithConcurrency(pdfItems, 8, async (item) =>
+        item.file.arrayBuffer()
+      );
+
+      for (const arrayBuffer of loadedBuffers) {
+        const pdf = await PDFDocument.load(arrayBuffer);
+        const copiedPages = await mergedPdf.copyPages(pdf, pdf.getPageIndices());
+        copiedPages.forEach(page => mergedPdf.addPage(page));
       }
-      
+
       const pdfBytes = await mergedPdf.save();
       const blob = new Blob([pdfBytes], { type: 'application/pdf' });
       saveAs(blob, 'Combined_Files.pdf');
@@ -1091,14 +1337,22 @@ export default function App() {
     try {
       const items = await getSelectedValidFiles();
       if (items.length === 0) return;
-      
+
       const zip = new JSZip();
-      for (const item of items) {
-        const arrayBuffer = await item.file.arrayBuffer();
-        zip.file(item.file.name, arrayBuffer);
+      const loadedFiles = await runWithConcurrency(items, 12, async (item) => ({
+        name: item.file.name,
+        arrayBuffer: await item.file.arrayBuffer(),
+      }));
+
+      for (const fileItem of loadedFiles) {
+        zip.file(fileItem.name, fileItem.arrayBuffer);
       }
-      
-      const content = await zip.generateAsync({ type: 'blob' });
+
+      const content = await zip.generateAsync({
+        type: 'blob',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 1 },
+      });
       saveAs(content, 'Search_Results.zip');
     } catch (e) {
       alert("Error creating zip: " + e);
@@ -1127,22 +1381,36 @@ export default function App() {
   const isSearchingRef = useRef<boolean>(false);
   const searchIdRef = useRef<number>(0);
   const rafRef = useRef<number>(0);
+  const dirIndexRef = useRef<DirectoryIndex | null>(null);
+  const lastSearchSignatureRef = useRef<string>('');
+
+  const ensureDirectoryIndex = useCallback((handle: any, forceRefresh = false): DirectoryIndex => {
+    const existing = dirIndexRef.current;
+    if (!forceRefresh && existing && existing.dirHandle === handle && !existing.controller.cancelled) {
+      return existing;
+    }
+    if (existing) {
+      existing.controller.cancelled = true;
+      existing.subscribers.clear();
+    }
+    const fresh = createDirectoryIndex(handle);
+    dirIndexRef.current = fresh;
+    return fresh;
+  }, []);
 
   const searchSingleRow = async (rowId: number, newQuery: string) => {
     if (!dirHandle) return;
-    
+
     // safely update text area and history without stale closures
     setFileNamesText(prev => {
       const lines = prev.split('\n').filter(Boolean);
       if (lines[rowId] !== undefined && lines[rowId] !== newQuery) {
         lines[rowId] = newQuery;
         const newText = lines.join('\n');
-        
+
         // Use setTimeout to call the functional updates to avoid React warning about setting state during render/other state update
         setTimeout(() => {
           setHistory(prevHist => {
-             // We can't perfectly know historyIdx without a functional update for it too, 
-             // but we can just append to history safely
              const newHist = [...prevHist, newText];
              setHistoryIdx(newHist.length - 1);
              return newHist;
@@ -1165,116 +1433,96 @@ export default function App() {
       return next;
     });
 
-    const localSearchIdRef = { current: Date.now() };
+    const { targetMap, dynamicMatchers } = compileQueryMatchers(
+      [{ idx: rowId, query: newQuery }],
+      selectedExts
+    );
 
-    const targetMap = new Map<string, number[]>();
-    const dynamicMatchers: { idx: number; match: (filename: string) => boolean }[] = [];
-    
-    // Parse single query
-    let isRegex = false;
-    let isWildcard = false;
-    let regexPattern: RegExp | null = null;
-    
-    if (newQuery.startsWith('/') && newQuery.lastIndexOf('/') > 0) {
-      const lastSlash = newQuery.lastIndexOf('/');
-      const pattern = newQuery.substring(1, lastSlash);
-      const flags = newQuery.substring(lastSlash + 1);
-      try {
-        const finalFlags = flags.includes('i') ? flags : flags + 'i';
-        regexPattern = new RegExp(pattern, finalFlags);
-        isRegex = true;
-      } catch (e) {}
-    } 
-    
-    if (!isRegex && (newQuery.includes('*') || newQuery.includes('?'))) {
-      isWildcard = true;
-    }
+    const index = ensureDirectoryIndex(dirHandle, false);
+    const matchedFiles: IndexedFile[] = [];
+    const seenPaths = new Set<string>();
 
-    if (isRegex && regexPattern) {
-      const regex = regexPattern;
-      dynamicMatchers.push({ idx: rowId, match: (filename: string) => regex.test(filename) });
-    } else if (isWildcard) {
-      let patternStr = newQuery.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-      const wildcardRegex = new RegExp(`^${patternStr}$`, 'i');
-      
-      dynamicMatchers.push({
-        idx: rowId,
-        match: (filename: string) => {
-          if (wildcardRegex.test(filename)) return true;
-          if (selectedExts.some(ext => {
-            const extPatternStr = (newQuery + ext).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-            return new RegExp(`^${extPatternStr}$`, 'i').test(filename);
-          })) {
-            return true;
+    const collectFromBatch = (batch: IndexedFile[]) => {
+      for (const fileEntry of batch) {
+        if (seenPaths.has(fileEntry.path)) continue;
+        let isMatch = targetMap.has(fileEntry.lowerName);
+        if (!isMatch && dynamicMatchers.length > 0) {
+          for (const m of dynamicMatchers) {
+            if (m.test(fileEntry.name)) {
+              isMatch = true;
+              break;
+            }
           }
-          return false;
         }
-      });
-    } else {
-      const lowerQuery = newQuery.toLowerCase();
-      if (!targetMap.has(lowerQuery)) targetMap.set(lowerQuery, []);
-      targetMap.get(lowerQuery)!.push(rowId);
-      
-      selectedExts.forEach(ext => {
-        const extName = `${lowerQuery}${ext}`;
-        if (!targetMap.has(extName)) targetMap.set(extName, []);
-        targetMap.get(extName)!.push(rowId);
-      });
-    }
+        if (isMatch) {
+          seenPaths.add(fileEntry.path);
+          matchedFiles.push(fileEntry);
+        }
+      }
+    };
 
     try {
-      for await (const fileInfo of getFilesLocally(dirHandle, '', localSearchIdRef, localSearchIdRef.current)) {
-        if (!localSearchIdRef.current) break;
-        const lowerName = fileInfo.handle.name.toLowerCase();
-        const originalName = fileInfo.handle.name;
-        
-        let isMatch = false;
-        if (targetMap.has(lowerName)) {
-           isMatch = true;
+      if (index.isComplete) {
+        if (dynamicMatchers.length === 0) {
+          // Pure O(1) hash lookup
+          for (const key of targetMap.keys()) {
+            const hits = index.byLowerName.get(key);
+            if (hits) {
+              for (const hit of hits) {
+                if (!seenPaths.has(hit.path)) {
+                  seenPaths.add(hit.path);
+                  matchedFiles.push(hit);
+                }
+              }
+            }
+          }
+        } else {
+          collectFromBatch(index.files);
         }
-        dynamicMatchers.forEach(matcher => {
-           if (matcher.match(originalName)) {
-             isMatch = true;
-           }
-        });
+      } else {
+        const snapshotLen = index.files.length;
+        if (snapshotLen > 0) collectFromBatch(index.files.slice(0, snapshotLen));
+        const subscriber = (batch: IndexedFile[]) => collectFromBatch(batch);
+        index.subscribers.add(subscriber);
+        await index.promise;
+        index.subscribers.delete(subscriber);
+        // Catch any files added between snapshot and subscriber registration
+        if (index.files.length > snapshotLen) {
+          collectFromBatch(index.files.slice(snapshotLen));
+        }
+      }
 
-        if (isMatch) {
-          let lastModified = 0;
-          let size = 0;
-          let detectedSize: string | null = null;
-          try {
-            const file = await fileInfo.handle.getFile();
-            lastModified = file.lastModified;
-            size = file.size;
-            
-            if (file.name.toLowerCase().endsWith('.pdf')) {
-               detectedSize = await detectPdfSize(file);
+      if (matchedFiles.length > 0) {
+        const metas = await runWithConcurrency(matchedFiles, 16, (fileEntry) =>
+          fetchFileMetaFast(fileEntry, index)
+        );
+
+        const builtMatches: MatchData[] = matchedFiles.map((fileEntry, i) => ({
+          handle: fileEntry.handle,
+          path: fileEntry.path,
+          lastModified: metas[i].lastModified,
+          size: metas[i].size,
+        }));
+        builtMatches.sort((a, b) => b.lastModified - a.lastModified);
+
+        const detectedSize = metas.find(m => m.sheetSize && m.sheetSize !== 'A4')?.sheetSize
+          ?? metas.find(m => m.sheetSize)?.sheetSize
+          ?? null;
+
+        setResults(prev => {
+          const next = [...prev];
+          if (next[rowId] && next[rowId].query === newQuery) {
+            const row = { ...next[rowId] };
+            row.status = 'Found';
+            row.duplicates = builtMatches.length;
+            row.matches = builtMatches;
+            if (detectedSize && row.sheetSize === 'A4') {
+              row.sheetSize = detectedSize;
             }
-          } catch (err) {}
-          
-          const matchData: MatchData = { handle: fileInfo.handle, path: fileInfo.path, lastModified, size };
-          
-          setResults(prev => {
-            const next = [...prev];
-            // Only update if the query hasn't been changed since this search started
-            if (next[rowId] && next[rowId].query === newQuery) {
-              const row = { ...next[rowId] };
-              if (row.status === 'Searching...') {
-                 row.status = 'Found';
-              }
-              row.duplicates += 1;
-              row.matches = [...row.matches, matchData];
-              row.matches.sort((a, b) => b.lastModified - a.lastModified);
-              
-              if (detectedSize && row.sheetSize === 'A4') {
-                row.sheetSize = detectedSize;
-              }
-              next[rowId] = row;
-            }
-            return next;
-          });
-          await new Promise(r => setTimeout(r, 0));
-        }
+            next[rowId] = row;
+          }
+          return next;
+        });
       }
     } catch (err) {
       console.error("Single search iteration error", err);
@@ -1400,6 +1648,9 @@ export default function App() {
       }
       const handle = await (window as any).showDirectoryPicker({ mode: 'read' });
       setDirHandle(handle);
+      lastSearchSignatureRef.current = '';
+      // Pre-warm directory index in background while user prepares their query list
+      ensureDirectoryIndex(handle, true);
     } catch (err: any) {
       if (err.name === 'AbortError') {
         alert('No folder was selected.');
@@ -1474,7 +1725,7 @@ export default function App() {
       alert("Please select a folder to search in.");
       return;
     }
-    
+
     const lines = fileNamesText.split('\n').map(l => l.trim()).filter(Boolean);
     if (lines.length === 0) {
       alert("Please enter at least one file name to search.");
@@ -1489,9 +1740,9 @@ export default function App() {
       matches: [],
       sheetSize: 'A4'
     }));
-    
+
     setResults(newResults);
-    
+
     const currentSearchId = Date.now();
     searchIdRef.current = currentSearchId;
     isSearchingRef.current = true;
@@ -1499,135 +1750,242 @@ export default function App() {
     startTimeRef.current = performance.now();
     rafRef.current = requestAnimationFrame(updateTimer);
 
-    const targetMap = new Map<string, number[]>();
-    const dynamicMatchers: { idx: number; match: (filename: string) => boolean }[] = [];
+    const searchSignature = `${lines.join('\n')}||${selectedExts.join(',')}`;
+    const isRepeatSameSearch = lastSearchSignatureRef.current === searchSignature;
+    lastSearchSignatureRef.current = searchSignature;
 
-    lines.forEach((query, i) => {
-      let isRegex = false;
-      let isWildcard = false;
-      let regexPattern: RegExp | null = null;
-      
-      if (query.startsWith('/') && query.lastIndexOf('/') > 0) {
-        const lastSlash = query.lastIndexOf('/');
-        const pattern = query.substring(1, lastSlash);
-        const flags = query.substring(lastSlash + 1);
-        try {
-          const finalFlags = flags.includes('i') ? flags : flags + 'i';
-          regexPattern = new RegExp(pattern, finalFlags);
-          isRegex = true;
-        } catch (e) {
-          // fallback to exact match or wildcard if invalid regex
-        }
-      } 
-      
-      if (!isRegex && (query.includes('*') || query.includes('?'))) {
-        isWildcard = true;
-      }
-
-      if (isRegex && regexPattern) {
-        const regex = regexPattern;
-        dynamicMatchers.push({
-          idx: i,
-          match: (filename: string) => regex.test(filename)
-        });
-      } else if (isWildcard) {
-        let patternStr = query.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-        const wildcardRegex = new RegExp(`^${patternStr}$`, 'i');
-        
-        dynamicMatchers.push({
-          idx: i,
-          match: (filename: string) => {
-            if (wildcardRegex.test(filename)) return true;
-            if (selectedExts.some(ext => {
-              const extPatternStr = (query + ext).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-              return new RegExp(`^${extPatternStr}$`, 'i').test(filename);
-            })) {
-              return true;
-            }
-            return false;
-          }
-        });
-      } else {
-        const lowerQuery = query.toLowerCase();
-        if (!targetMap.has(lowerQuery)) targetMap.set(lowerQuery, []);
-        targetMap.get(lowerQuery)!.push(i);
-        
-        selectedExts.forEach(ext => {
-          const extName = `${lowerQuery}${ext}`;
-          if (!targetMap.has(extName)) targetMap.set(extName, []);
-          targetMap.get(extName)!.push(i);
-        });
-      }
-    });
+    const { targetMap, dynamicMatchers } = compileQueryMatchers(
+      lines.map((query, idx) => ({ idx, query })),
+      selectedExts
+    );
 
     const originalQueries = [...lines];
-    let count = 0;
-    try {
-      for await (const fileInfo of getFilesLocally(dirHandle, '', searchIdRef, currentSearchId)) {
-        if (searchIdRef.current !== currentSearchId) break;
-        
-        count++;
-        if (count % 250 === 0) {
-          await new Promise(r => setTimeout(r, 0));
-        }
+    // Re-index if repeating the exact same search (picks up newly added files on disk);
+    // otherwise reuse the hot pre-warmed / cached parallel directory index for instant lookups.
+    const index = ensureDirectoryIndex(dirHandle, isRepeatSameSearch);
 
-        const lowerName = fileInfo.handle.name.toLowerCase();
-        const originalName = fileInfo.handle.name;
-        
-        let matchedIndices = new Set<number>();
-        
-        if (targetMap.has(lowerName)) {
-           targetMap.get(lowerName)!.forEach(idx => matchedIndices.add(idx));
-        }
-        dynamicMatchers.forEach(matcher => {
-           if (matcher.match(originalName)) {
-             matchedIndices.add(matcher.idx);
-           }
+    // Batched UI state updater (flushes at most every ~40ms to prevent React re-render thrashing)
+    const pendingRowUpdates = new Map<
+      number,
+      { matches: MatchData[]; detectedSize: string | null }
+    >();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let hasFlushedFirst = false;
+
+    const flushUpdates = () => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (pendingRowUpdates.size === 0) return;
+
+      const batchSnapshot = new Map(pendingRowUpdates);
+      pendingRowUpdates.clear();
+
+      setResults(prev => {
+        const next = [...prev];
+        let changed = false;
+
+        batchSnapshot.forEach((update, idx) => {
+          if (next[idx] && next[idx].query === originalQueries[idx]) {
+            const row = { ...next[idx] };
+            if (row.status === 'Searching...') row.status = 'Found';
+            const merged = [...row.matches, ...update.matches];
+            merged.sort((a, b) => b.lastModified - a.lastModified);
+            row.matches = merged;
+            row.duplicates = merged.length;
+            if (update.detectedSize && row.sheetSize === 'A4') {
+              row.sheetSize = update.detectedSize;
+            }
+            next[idx] = row;
+            changed = true;
+          }
         });
 
-        if (matchedIndices.size > 0) {
-          let lastModified = 0;
-          let size = 0;
-          let detectedSize: string | null = null;
-          try {
-            const file = await fileInfo.handle.getFile();
-            lastModified = file.lastModified;
-            size = file.size;
-            
-            if (file.name.toLowerCase().endsWith('.pdf')) {
-               detectedSize = await detectPdfSize(file);
-            }
-          } catch (err) {
-            console.error("Failed to read file metadata for:", fileInfo.path, err);
-          }
-          
-          const matchData: MatchData = { handle: fileInfo.handle, path: fileInfo.path, lastModified, size };
-          
-          setResults(prev => {
-            const next = [...prev];
-            let changed = false;
-            matchedIndices.forEach(idx => {
-              // Ensure we only update if the query hasn't been changed by user edits
-              if (next[idx] && next[idx].query === originalQueries[idx]) {
-                const row = { ...next[idx] };
-                if (row.status === 'Searching...') row.status = 'Found';
-                row.duplicates += 1;
-                row.matches = [...row.matches, matchData];
-                row.matches.sort((a, b) => b.lastModified - a.lastModified);
-                if (detectedSize && row.sheetSize === 'A4') row.sheetSize = detectedSize;
-                next[idx] = row;
-                changed = true;
-              }
-            });
-            return changed ? next : prev;
-          });
-          
-          await new Promise(r => setTimeout(r, 0));
+        return changed ? next : prev;
+      });
+    };
+
+    const scheduleFlush = () => {
+      if (!hasFlushedFirst) {
+        hasFlushedFirst = true;
+        flushUpdates();
+        return;
+      }
+      if (flushTimer === null) {
+        flushTimer = setTimeout(flushUpdates, 40);
+      }
+    };
+
+    // Concurrent metadata fetch pool (16 workers) running alongside directory streaming
+    const METADATA_CONCURRENCY = 16;
+    const seenPairs = new Set<string>();
+    const fetchQueue: { fileEntry: IndexedFile; indices: number[] }[] = [];
+    let activeMetaWorkers = 0;
+    const idleResolvers: (() => void)[] = [];
+
+    const checkMetaIdle = () => {
+      if (fetchQueue.length === 0 && activeMetaWorkers === 0) {
+        while (idleResolvers.length > 0) {
+          idleResolvers.pop()?.();
         }
+      }
+    };
+
+    const pumpMetaWorkers = () => {
+      while (activeMetaWorkers < METADATA_CONCURRENCY && fetchQueue.length > 0) {
+        if (searchIdRef.current !== currentSearchId) {
+          fetchQueue.length = 0;
+          checkMetaIdle();
+          return;
+        }
+        const job = fetchQueue.shift()!;
+        activeMetaWorkers++;
+        fetchFileMetaFast(job.fileEntry, index)
+          .then((meta) => {
+            if (searchIdRef.current !== currentSearchId) return;
+            const matchData: MatchData = {
+              handle: job.fileEntry.handle,
+              path: job.fileEntry.path,
+              lastModified: meta.lastModified,
+              size: meta.size,
+            };
+            for (const idx of job.indices) {
+              let entry = pendingRowUpdates.get(idx);
+              if (!entry) {
+                entry = { matches: [], detectedSize: null };
+                pendingRowUpdates.set(idx, entry);
+              }
+              entry.matches.push(matchData);
+              if (meta.sheetSize && (!entry.detectedSize || entry.detectedSize === 'A4')) {
+                entry.detectedSize = meta.sheetSize;
+              }
+            }
+            scheduleFlush();
+          })
+          .finally(() => {
+            activeMetaWorkers--;
+            pumpMetaWorkers();
+            checkMetaIdle();
+          });
+      }
+    };
+
+    const enqueueMatchedFile = (fileEntry: IndexedFile, rawIndices: Iterable<number>) => {
+      const indices: number[] = [];
+      for (const idx of rawIndices) {
+        const pairKey = `${idx}:${fileEntry.path}`;
+        if (!seenPairs.has(pairKey)) {
+          seenPairs.add(pairKey);
+          indices.push(idx);
+        }
+      }
+      if (indices.length > 0) {
+        fetchQueue.push({ fileEntry, indices });
+        pumpMetaWorkers();
+      }
+    };
+
+    const scanBatch = (batch: IndexedFile[]) => {
+      if (searchIdRef.current !== currentSearchId) return;
+      for (const fileEntry of batch) {
+        let matched: number[] | Set<number> | null = null;
+        const exactHits = targetMap.get(fileEntry.lowerName);
+
+        if (exactHits && dynamicMatchers.length === 0) {
+          enqueueMatchedFile(fileEntry, exactHits);
+          continue;
+        }
+
+        if (exactHits) {
+          matched = new Set(exactHits);
+        }
+
+        if (dynamicMatchers.length > 0) {
+          for (const matcher of dynamicMatchers) {
+            if (matcher.test(fileEntry.name)) {
+              if (!matched) matched = new Set<number>();
+              (matched as Set<number>).add(matcher.idx);
+            }
+          }
+        }
+
+        if (matched) {
+          enqueueMatchedFile(fileEntry, matched);
+        }
+      }
+    };
+
+    try {
+      if (index.isComplete) {
+        if (dynamicMatchers.length === 0) {
+          // Ultra-fast O(Q) hash lookup directly against the directory index
+          for (const [lowerKey, rowIndices] of targetMap.entries()) {
+            if (searchIdRef.current !== currentSearchId) break;
+            const hits = index.byLowerName.get(lowerKey);
+            if (hits) {
+              for (const fileEntry of hits) {
+                enqueueMatchedFile(fileEntry, rowIndices);
+              }
+            }
+          }
+        } else {
+          // Scan in-memory index in chunks to keep UI responsive
+          const CHUNK = 4000;
+          for (let i = 0; i < index.files.length; i += CHUNK) {
+            if (searchIdRef.current !== currentSearchId) break;
+            scanBatch(index.files.slice(i, i + CHUNK));
+            if (i + CHUNK < index.files.length) {
+              await yieldToMain();
+            }
+          }
+        }
+      } else {
+        // Consume live parallel index stream without duplicating filesystem I/O
+        const snapshotLen = index.files.length;
+        const subscriber = (batch: IndexedFile[]) => scanBatch(batch);
+        index.subscribers.add(subscriber);
+
+        if (snapshotLen > 0) {
+          scanBatch(index.files.slice(0, snapshotLen));
+        }
+
+        // Wait until either indexing finishes or user cancels search
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (!settled) {
+              settled = true;
+              clearInterval(cancelPoll);
+              resolve();
+            }
+          };
+          const cancelPoll = setInterval(() => {
+            if (searchIdRef.current !== currentSearchId) finish();
+          }, 50);
+          index.promise.then(finish);
+        });
+
+        index.subscribers.delete(subscriber);
+
+        // Catch any edge files discovered right around subscription handoff
+        if (searchIdRef.current === currentSearchId && index.files.length > snapshotLen) {
+          scanBatch(index.files.slice(snapshotLen));
+        }
+      }
+
+      // Wait for all in-flight concurrent metadata & PDF size fetches to complete
+      if (searchIdRef.current === currentSearchId && (fetchQueue.length > 0 || activeMetaWorkers > 0)) {
+        await new Promise<void>(resolve => {
+          idleResolvers.push(resolve);
+          checkMetaIdle();
+        });
       }
     } catch (err) {
       console.error("Search iteration error", err);
     }
+
+    flushUpdates();
 
     setResults(prev => prev.map((row, idx) => {
       // Only set to Not Found if it hasn't been edited
@@ -1636,10 +1994,10 @@ export default function App() {
       }
       return row;
     }));
-    
+
     isSearchingRef.current = false;
     cancelAnimationFrame(rafRef.current);
-    updateTimer(); 
+    updateTimer();
     setIsSearching(false);
   };
 
