@@ -8,12 +8,33 @@ import {
   FolderOpen, ClipboardPaste, Search, Play, Moon, Sun, Zap,
   Undo2, Redo2, Trash2, Eye, ExternalLink, ChevronDown, ChevronUp, X,
   ArrowUpDown, Filter, XCircle, Info, Edit2, Check, GripVertical, Plus,
-  CheckCircle2, Loader2, Layers, Copy, Printer, Archive, Download, FileText
+  CheckCircle2, Loader2, Layers, Copy, Printer, Archive, Download, FileText,
+  Clock, AlertCircle, RefreshCw
 } from 'lucide-react';
 import { PDFDocument } from 'pdf-lib';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import { motion, AnimatePresence } from 'motion/react';
+import {
+  RecentFolderEntry,
+  MultiTabMessage,
+  getTabIdentity,
+  loadRecentFolders,
+  saveRecentFolder,
+  removeRecentFolder,
+  verifyFolderPermission,
+  createMultiTabChannel,
+} from './folderStore';
+import {
+  IndexedFile,
+  CachedFileMeta,
+  VirtualDirHandle,
+  ParallelDirectoryIndex,
+  SearchMatchHit,
+  compileSerializableQuery,
+  createVirtualDirectoryIndex,
+  createParallelDirectoryIndex,
+} from './parallelIndexPool';
 
 const EXTENSIONS = [
   ".pdf", ".dwg", ".dxf", ".xls", ".xlsx", ".csv", ".doc", ".docx",
@@ -242,32 +263,6 @@ async function detectPdfSize(file: File): Promise<string> {
   }
 }
 
-type IndexedFile = {
-  handle: any;
-  name: string;
-  lowerName: string;
-  path: string;
-};
-
-type CachedFileMeta = {
-  lastModified: number;
-  size: number;
-  sheetSize: string | null;
-};
-
-type DirectoryIndex = {
-  dirHandle: any;
-  files: IndexedFile[];
-  byLowerName: Map<string, IndexedFile[]>;
-  metaCache: Map<string, CachedFileMeta>;
-  isComplete: boolean;
-  promise: Promise<void>;
-  controller: { cancelled: boolean };
-  subscribers: Set<(batch: IndexedFile[]) => void>;
-};
-
-const yieldToMain = () => new Promise<void>(resolve => setTimeout(resolve, 0));
-
 // Bounded concurrent worker pool preserving input order
 async function runWithConcurrency<T, R>(
   items: T[],
@@ -293,7 +288,7 @@ async function runWithConcurrency<T, R>(
 
 async function fetchFileMetaFast(
   fileEntry: IndexedFile,
-  index: DirectoryIndex
+  index: ParallelDirectoryIndex
 ): Promise<CachedFileMeta> {
   const cached = index.metaCache.get(fileEntry.path);
   if (cached) return cached;
@@ -315,162 +310,6 @@ async function fetchFileMetaFast(
   const meta: CachedFileMeta = { lastModified, size, sheetSize };
   index.metaCache.set(fileEntry.path, meta);
   return meta;
-}
-
-// Parallel 24-way concurrent directory indexer with live batch streaming & O(1) lookup map
-function createDirectoryIndex(dirHandle: any): DirectoryIndex {
-  const index: DirectoryIndex = {
-    dirHandle,
-    files: [],
-    byLowerName: new Map(),
-    metaCache: new Map(),
-    isComplete: false,
-    promise: Promise.resolve(),
-    controller: { cancelled: false },
-    subscribers: new Set(),
-  };
-
-  const CONCURRENCY = 24;
-  const queue: { handle: any; path: string }[] = [{ handle: dirHandle, path: '' }];
-  const waiters: (() => void)[] = [];
-  let activeWorkers = 0;
-  let lastYield = performance.now();
-
-  const wakeAll = () => {
-    while (waiters.length > 0) {
-      const resolve = waiters.pop();
-      resolve?.();
-    }
-  };
-
-  const runWorker = async () => {
-    while (!index.controller.cancelled) {
-      const task = queue.pop();
-      if (!task) {
-        if (activeWorkers === 0) return;
-        await new Promise<void>(resolve => waiters.push(resolve));
-        continue;
-      }
-
-      activeWorkers++;
-      try {
-        const batch: IndexedFile[] = [];
-        for await (const entry of task.handle.values()) {
-          if (index.controller.cancelled) break;
-
-          if (entry.kind === 'file') {
-            const name: string = entry.name;
-            const lowerName = name.toLowerCase();
-            const fileEntry: IndexedFile = {
-              handle: entry,
-              name,
-              lowerName,
-              path: `${task.path}/${name}`,
-            };
-            index.files.push(fileEntry);
-            const existing = index.byLowerName.get(lowerName);
-            if (existing) existing.push(fileEntry);
-            else index.byLowerName.set(lowerName, [fileEntry]);
-            batch.push(fileEntry);
-          } else if (entry.kind === 'directory') {
-            queue.push({ handle: entry, path: `${task.path}/${entry.name}` });
-            if (waiters.length > 0) {
-              waiters.pop()?.();
-            }
-          }
-
-          if (performance.now() - lastYield > 14) {
-            lastYield = performance.now();
-            await yieldToMain();
-          }
-        }
-
-        if (batch.length > 0 && index.subscribers.size > 0 && !index.controller.cancelled) {
-          index.subscribers.forEach(cb => cb(batch));
-        }
-      } catch (err) {
-        // Ignore unreadable systemic folders
-      } finally {
-        activeWorkers--;
-        if (queue.length === 0 && activeWorkers === 0) {
-          wakeAll();
-        }
-      }
-    }
-  };
-
-  index.promise = Promise.all(Array.from({ length: CONCURRENCY }, () => runWorker())).then(() => {
-    if (!index.controller.cancelled) {
-      index.isComplete = true;
-    }
-    wakeAll();
-  });
-
-  return index;
-}
-
-type CompiledMatchers = {
-  targetMap: Map<string, number[]>;
-  dynamicMatchers: { idx: number; test: (filename: string) => boolean }[];
-};
-
-const escapeWildcardPattern = (str: string) =>
-  str.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-
-function compileQueryMatchers(
-  queries: { idx: number; query: string }[],
-  selectedExts: string[]
-): CompiledMatchers {
-  const targetMap = new Map<string, number[]>();
-  const dynamicMatchers: { idx: number; test: (filename: string) => boolean }[] = [];
-
-  for (const { idx, query } of queries) {
-    let isRegex = false;
-    let regexPattern: RegExp | null = null;
-
-    if (query.startsWith('/') && query.lastIndexOf('/') > 0) {
-      const lastSlash = query.lastIndexOf('/');
-      const pattern = query.substring(1, lastSlash);
-      const flags = query.substring(lastSlash + 1);
-      try {
-        const finalFlags = flags.includes('i') ? flags : flags + 'i';
-        regexPattern = new RegExp(pattern, finalFlags);
-        isRegex = true;
-      } catch (e) {
-        // fallback to exact match or wildcard if invalid regex
-      }
-    }
-
-    const isWildcard = !isRegex && (query.includes('*') || query.includes('?'));
-
-    if (isRegex && regexPattern) {
-      const regex = regexPattern;
-      dynamicMatchers.push({ idx, test: (filename: string) => regex.test(filename) });
-    } else if (isWildcard) {
-      const basePattern = escapeWildcardPattern(query);
-      const extPatterns = selectedExts.map(ext => escapeWildcardPattern(query + ext));
-      const combinedSource =
-        extPatterns.length > 0
-          ? `^(?:${basePattern}|${extPatterns.join('|')})$`
-          : `^${basePattern}$`;
-      const combinedRegex = new RegExp(combinedSource, 'i');
-      dynamicMatchers.push({ idx, test: (filename: string) => combinedRegex.test(filename) });
-    } else {
-      const lowerQuery = query.toLowerCase();
-      const baseArr = targetMap.get(lowerQuery);
-      if (baseArr) baseArr.push(idx);
-      else targetMap.set(lowerQuery, [idx]);
-
-      for (const ext of selectedExts) {
-        const extName = `${lowerQuery}${ext}`;
-        const extArr = targetMap.get(extName);
-        if (extArr) extArr.push(idx);
-        else targetMap.set(extName, [idx]);
-      }
-    }
-  }
-
-  return { targetMap, dynamicMatchers };
 }
 
 const AnimatedDots = () => {
@@ -1166,6 +1005,37 @@ export default function App() {
   const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set());
   const [showPrintSettings, setShowPrintSettings] = useState(false);
 
+  // Multi-tab folder coordination, recent folders & non-blocking notifications
+  const [recentFolders, setRecentFolders] = useState<RecentFolderEntry[]>([]);
+  const [isPickingFolder, setIsPickingFolder] = useState(false);
+  const [folderNotice, setFolderNotice] = useState<{
+    message: string;
+    tone: 'info' | 'warning' | 'error';
+    showFallbackBtn?: boolean;
+  } | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    tone: 'info' | 'success' | 'error';
+  } | null>(null);
+
+  const tabIdRef = useRef<string>(getTabIdentity().tabId);
+  const channelRef = useRef<BroadcastChannel | null>(null);
+  const isPickingFolderRef = useRef<boolean>(false);
+  const fallbackFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pauseSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback(
+    (message: string, tone: 'info' | 'success' | 'error' = 'info') => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      setToast({ message, tone });
+      toastTimerRef.current = setTimeout(() => {
+        setToast(null);
+      }, 4000);
+    },
+    []
+  );
+
   const toggleRowSelection = useCallback((id: number) => {
     setSelectedRows(prev => {
       const next = new Set(prev);
@@ -1276,7 +1146,7 @@ export default function App() {
       }
 
       if (mergedPdf.getPageCount() === 0) {
-         alert("No printable pages found.");
+         showToast("No printable pages found.", "error");
          return;
       }
 
@@ -1299,12 +1169,12 @@ export default function App() {
             iframe.contentWindow?.print();
          } catch(e) {
             console.error(e);
-            alert("Could not trigger print automatically. Please allow popups or download the file instead.");
+            showToast("Could not trigger print automatically. Please allow popups or download the file instead.", "error");
          }
       };
 
     } catch (e) {
-      alert("Error preparing print job: " + e);
+      showToast("Error preparing print job: " + e, "error");
     }
   };
 
@@ -1329,7 +1199,7 @@ export default function App() {
       const blob = new Blob([pdfBytes], { type: 'application/pdf' });
       saveAs(blob, 'Combined_Files.pdf');
     } catch (e) {
-      alert("Error combining files: " + e);
+      showToast("Error combining files: " + e, "error");
     }
   };
 
@@ -1355,7 +1225,7 @@ export default function App() {
       });
       saveAs(content, 'Search_Results.zip');
     } catch (e) {
-      alert("Error creating zip: " + e);
+      showToast("Error creating zip: " + e, "error");
     }
   };
 
@@ -1366,9 +1236,9 @@ export default function App() {
       
       const names = items.map(i => i.file.name).join('\n');
       await navigator.clipboard.writeText(names);
-      alert("Copied " + items.length + " file names to clipboard!");
+      showToast(`Copied ${items.length} file names to clipboard.`, "success");
     } catch (e) {
-      alert("Error copying files: " + e);
+      showToast("Error copying files: " + e, "error");
     }
   };
 
@@ -1381,25 +1251,54 @@ export default function App() {
   const isSearchingRef = useRef<boolean>(false);
   const searchIdRef = useRef<number>(0);
   const rafRef = useRef<number>(0);
-  const dirIndexRef = useRef<DirectoryIndex | null>(null);
-  const lastSearchSignatureRef = useRef<string>('');
+  const dirIndexRef = useRef<ParallelDirectoryIndex | null>(null);
+  const activeFolderKeyRef = useRef<string | null>(null);
+  const preIndexTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const ensureDirectoryIndex = useCallback((handle: any, forceRefresh = false): DirectoryIndex => {
-    const existing = dirIndexRef.current;
-    if (!forceRefresh && existing && existing.dirHandle === handle && !existing.controller.cancelled) {
-      return existing;
-    }
-    if (existing) {
-      existing.controller.cancelled = true;
-      existing.subscribers.clear();
-    }
-    const fresh = createDirectoryIndex(handle);
-    dirIndexRef.current = fresh;
-    return fresh;
-  }, []);
+  const ensureDirectoryIndex = useCallback(
+    (handle: any, forceRefresh = false, offlineKey?: string | null): ParallelDirectoryIndex => {
+      if (preIndexTimerRef.current) {
+        clearTimeout(preIndexTimerRef.current);
+        preIndexTimerRef.current = null;
+      }
+      const existing = dirIndexRef.current;
+      const isVirtual = handle?.kind === 'virtual-directory';
+      if (
+        (!forceRefresh || isVirtual) &&
+        existing &&
+        existing.dirHandle === handle &&
+        !existing.cancelled
+      ) {
+        return existing;
+      }
+      if (existing) {
+        existing.terminate();
+      }
+      const initialConcurrencyPerWorker =
+        typeof document !== 'undefined' && document.hidden ? 4 : 16;
+      const fresh = createParallelDirectoryIndex(handle, {
+        offlineCacheKey: offlineKey ?? activeFolderKeyRef.current,
+        initialConcurrencyPerWorker,
+      });
+      dirIndexRef.current = fresh;
+      return fresh;
+    },
+    []
+  );
 
   const searchSingleRow = async (rowId: number, newQuery: string) => {
     if (!dirHandle) return;
+    if (dirHandle.kind === 'directory') {
+      const granted = await verifyFolderPermission(dirHandle, true);
+      if (!granted) {
+        setFolderNotice({
+          message: 'Folder access expired. Please re-select the folder.',
+          tone: 'warning',
+          showFallbackBtn: true,
+        });
+        return;
+      }
+    }
 
     // safely update text area and history without stale closures
     setFileNamesText(prev => {
@@ -1433,7 +1332,7 @@ export default function App() {
       return next;
     });
 
-    const { targetMap, dynamicMatchers } = compileQueryMatchers(
+    const querySpec = compileSerializableQuery(
       [{ idx: rowId, query: newQuery }],
       selectedExts
     );
@@ -1442,58 +1341,22 @@ export default function App() {
     const matchedFiles: IndexedFile[] = [];
     const seenPaths = new Set<string>();
 
-    const collectFromBatch = (batch: IndexedFile[]) => {
-      for (const fileEntry of batch) {
-        if (seenPaths.has(fileEntry.path)) continue;
-        let isMatch = targetMap.has(fileEntry.lowerName);
-        if (!isMatch && dynamicMatchers.length > 0) {
-          for (const m of dynamicMatchers) {
-            if (m.test(fileEntry.name)) {
-              isMatch = true;
-              break;
-            }
-          }
-        }
-        if (isMatch) {
-          seenPaths.add(fileEntry.path);
-          matchedFiles.push(fileEntry);
-        }
-      }
-    };
-
     try {
-      if (index.isComplete) {
-        if (dynamicMatchers.length === 0) {
-          // Pure O(1) hash lookup
-          for (const key of targetMap.keys()) {
-            const hits = index.byLowerName.get(key);
-            if (hits) {
-              for (const hit of hits) {
-                if (!seenPaths.has(hit.path)) {
-                  seenPaths.add(hit.path);
-                  matchedFiles.push(hit);
-                }
-              }
+      await index.search(
+        querySpec,
+        (hits: SearchMatchHit[]) => {
+          for (const hit of hits) {
+            if (!seenPaths.has(hit.fileEntry.path)) {
+              seenPaths.add(hit.fileEntry.path);
+              matchedFiles.push(hit.fileEntry);
             }
           }
-        } else {
-          collectFromBatch(index.files);
-        }
-      } else {
-        const snapshotLen = index.files.length;
-        if (snapshotLen > 0) collectFromBatch(index.files.slice(0, snapshotLen));
-        const subscriber = (batch: IndexedFile[]) => collectFromBatch(batch);
-        index.subscribers.add(subscriber);
-        await index.promise;
-        index.subscribers.delete(subscriber);
-        // Catch any files added between snapshot and subscriber registration
-        if (index.files.length > snapshotLen) {
-          collectFromBatch(index.files.slice(snapshotLen));
-        }
-      }
+        },
+        () => false
+      );
 
       if (matchedFiles.length > 0) {
-        const metas = await runWithConcurrency(matchedFiles, 16, (fileEntry) =>
+        const metas = await runWithConcurrency(matchedFiles, 24, (fileEntry) =>
           fetchFileMetaFast(fileEntry, index)
         );
 
@@ -1640,25 +1503,345 @@ export default function App() {
     });
   };
 
-  const handleSelectFolder = async () => {
-    try {
-      if (!('showDirectoryPicker' in window)) {
-        alert('Folder selection is not supported in this browser or requires adjusting your privacy shields. Please use a Chromium-based browser like Chrome, Edge, Brave, or Opera.');
+  // Multi-tab BroadcastChannel coordination, IndexedDB recent folders & visibility throttling
+  useEffect(() => {
+    let active = true;
+
+    loadRecentFolders().then(async (list) => {
+      if (!active) return;
+      setRecentFolders(list);
+
+      // Silently restore this tab's last folder on reload if permission is already granted
+      try {
+        const savedKey = sessionStorage.getItem('hookfiles_tab_folder_key');
+        if (savedKey) {
+          const match = list.find(item => item.key === savedKey);
+          if (match) {
+            const granted = await verifyFolderPermission(match.handle, false);
+            if (active && granted) {
+              activeFolderKeyRef.current = match.key;
+              setDirHandle(match.handle);
+              // Kick off high-speed off-main-thread parallel background pre-indexing
+              preIndexTimerRef.current = setTimeout(() => {
+                if (active) {
+                  ensureDirectoryIndex(match.handle, false, match.key);
+                }
+              }, 200);
+            }
+          }
+        }
+      } catch {
+        // Ignore sessionStorage restrictions
+      }
+    });
+
+    const channel = createMultiTabChannel();
+    channelRef.current = channel;
+
+    if (channel) {
+      channel.onmessage = (event: MessageEvent<MultiTabMessage>) => {
+        const msg = event.data;
+        if (!msg || msg.tabId === tabIdRef.current) return;
+
+        if (msg.type === 'PICKER_OPENING') {
+          // Pause background directory indexing across all workers while another tab holds Chromium's OS picker
+          dirIndexRef.current?.setPaused(true);
+          if (pauseSafetyTimerRef.current) clearTimeout(pauseSafetyTimerRef.current);
+          pauseSafetyTimerRef.current = setTimeout(() => {
+            dirIndexRef.current?.setPaused(false);
+          }, 20000);
+        } else if (msg.type === 'PICKER_CLOSED') {
+          if (pauseSafetyTimerRef.current) {
+            clearTimeout(pauseSafetyTimerRef.current);
+            pauseSafetyTimerRef.current = null;
+          }
+          dirIndexRef.current?.setPaused(false);
+        } else if (msg.type === 'FOLDERS_UPDATED') {
+          loadRecentFolders().then((list) => {
+            if (active) setRecentFolders(list);
+          });
+        }
+      };
+    }
+
+    const handleVisibilityChange = () => {
+      const idx = dirIndexRef.current;
+      if (idx && !idx.isComplete) {
+        idx.setConcurrency(document.hidden ? 4 : 16);
+      }
+    };
+
+    const handleBeforeUnload = () => {
+      if (isPickingFolderRef.current) {
+        try {
+          channel?.postMessage({ type: 'PICKER_CLOSED', tabId: tabIdRef.current });
+        } catch {
+          // Ignore
+        }
+      }
+      dirIndexRef.current?.terminate();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      if (preIndexTimerRef.current) clearTimeout(preIndexTimerRef.current);
+      if (pauseSafetyTimerRef.current) clearTimeout(pauseSafetyTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (isPickingFolderRef.current) {
+        try {
+          channel?.postMessage({ type: 'PICKER_CLOSED', tabId: tabIdRef.current });
+        } catch {
+          // Ignore
+        }
+      }
+      dirIndexRef.current?.terminate();
+      channel?.close();
+      channelRef.current = null;
+    };
+  }, [ensureDirectoryIndex]);
+
+  // Per-tab browser title so multiple open tabs are instantly distinguishable
+  useEffect(() => {
+    if (isSearching && dirHandle?.name) {
+      document.title = `Searching /${dirHandle.name} — HookFiles`;
+    } else if (dirHandle?.name) {
+      document.title = `/${dirHandle.name} — HookFiles`;
+    } else {
+      document.title = 'HookFiles';
+    }
+  }, [dirHandle, isSearching]);
+
+  const activateDirectoryHandle = useCallback(
+    async (handle: any, savedKey?: string) => {
+      if (preIndexTimerRef.current) {
+        clearTimeout(preIndexTimerRef.current);
+        preIndexTimerRef.current = null;
+      }
+
+      // Cancel any previous folder's worker pool so it never leaks I/O across selections
+      if (dirIndexRef.current && dirIndexRef.current.dirHandle !== handle) {
+        dirIndexRef.current.terminate();
+        dirIndexRef.current = null;
+      }
+
+      setDirHandle(handle);
+      setFolderNotice(null);
+
+      // For compatibility-picked virtual directories, build the O(1) index immediately in RAM (<5ms)
+      if (handle?.kind === 'virtual-directory') {
+        activeFolderKeyRef.current = null;
+        dirIndexRef.current = createVirtualDirectoryIndex(handle as VirtualDirHandle);
+        try {
+          sessionStorage.removeItem('hookfiles_tab_folder_key');
+        } catch {
+          // Ignore
+        }
         return;
       }
-      const handle = await (window as any).showDirectoryPicker({ mode: 'read' });
-      setDirHandle(handle);
-      lastSearchSignatureRef.current = '';
-      // Pre-warm directory index in background while user prepares their query list
-      ensureDirectoryIndex(handle, true);
-    } catch (err: any) {
-      if (err.name === 'AbortError') {
-        alert('No folder was selected.');
-      } else if (err.name === 'SecurityError') {
-        alert('Security Error: Folder access is blocked in this view. Please click "Open App" (the arrow icon in the top right corner of the preview) to use this application in a new dedicated tab.');
+
+      // Native handles: save to IndexedDB for 1-click multi-tab reuse & offline path caching
+      let resolvedKey: string | null = savedKey || null;
+      try {
+        const updated = await saveRecentFolder(handle);
+        setRecentFolders(updated);
+        resolvedKey = savedKey || updated[0]?.key || null;
+        if (resolvedKey) {
+          try {
+            sessionStorage.setItem('hookfiles_tab_folder_key', resolvedKey);
+          } catch {
+            // Ignore
+          }
+        }
+        channelRef.current?.postMessage({
+          type: 'FOLDERS_UPDATED',
+          tabId: tabIdRef.current,
+        } satisfies MultiTabMessage);
+      } catch {
+        // IndexedDB unavailable in private mode; folder still works normally
+      }
+
+      activeFolderKeyRef.current = resolvedKey;
+
+      // Launch high-speed off-main-thread multi-worker parallel background pre-indexing
+      // after a brief 200ms settle delay so the picker closes cleanly across all tabs.
+      preIndexTimerRef.current = setTimeout(() => {
+        ensureDirectoryIndex(handle, false, resolvedKey);
+      }, 200);
+    },
+    [ensureDirectoryIndex]
+  );
+
+  const handleRefreshFolderIndex = useCallback(async () => {
+    if (!dirHandle || dirHandle.kind !== 'directory') return;
+    const granted = await verifyFolderPermission(dirHandle, true);
+    if (!granted) {
+      setFolderNotice({
+        message: 'Folder access expired. Please re-select the folder.',
+        tone: 'warning',
+        showFallbackBtn: true,
+      });
+      return;
+    }
+    ensureDirectoryIndex(dirHandle, true, activeFolderKeyRef.current);
+    showToast(`Rescanning /${dirHandle.name} offline in background...`, 'info');
+  }, [dirHandle, ensureDirectoryIndex, showToast]);
+
+  const openCompatibilityFolderPicker = useCallback(() => {
+    const input = fallbackFolderInputRef.current;
+    if (!input) return;
+    input.value = '';
+    setFolderNotice(null);
+    input.click();
+  }, []);
+
+  const handleFallbackFolderChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const fileList = e.target.files;
+      if (!fileList || fileList.length === 0) {
+        return;
+      }
+      const files = Array.from(fileList) as File[];
+      const firstRel = (files[0] as any).webkitRelativePath as string | undefined;
+      const folderName =
+        firstRel && firstRel.includes('/')
+          ? firstRel.slice(0, firstRel.indexOf('/'))
+          : 'Selected Folder';
+
+      const virtualHandle: VirtualDirHandle = {
+        kind: 'virtual-directory',
+        name: folderName,
+        files,
+      };
+      activateDirectoryHandle(virtualHandle);
+      e.target.value = '';
+    },
+    [activateDirectoryHandle]
+  );
+
+  const handleSelectRecentFolder = useCallback(
+    async (entry: RecentFolderEntry) => {
+      setFolderNotice(null);
+      const granted = await verifyFolderPermission(entry.handle, true);
+      if (granted) {
+        await activateDirectoryHandle(entry.handle, entry.key);
       } else {
-        alert(`Failed to select folder: ${err.message || err.name}`);
+        setFolderNotice({
+          message: `Permission needed for /${entry.name}. Click Choose Folder or use the compatibility picker.`,
+          tone: 'warning',
+          showFallbackBtn: true,
+        });
+      }
+    },
+    [activateDirectoryHandle]
+  );
+
+  const handleRemoveRecentFolder = useCallback(
+    async (e: React.MouseEvent, key: string) => {
+      e.stopPropagation();
+      const updated = await removeRecentFolder(key);
+      setRecentFolders(updated);
+      try {
+        if (sessionStorage.getItem('hookfiles_tab_folder_key') === key) {
+          sessionStorage.removeItem('hookfiles_tab_folder_key');
+        }
+      } catch {
+        // Ignore
+      }
+      channelRef.current?.postMessage({
+        type: 'FOLDERS_UPDATED',
+        tabId: tabIdRef.current,
+      } satisfies MultiTabMessage);
+    },
+    []
+  );
+
+  const handleSelectFolder = async () => {
+    if (isPickingFolderRef.current) return;
+
+    setFolderNotice(null);
+
+    const hasNativePicker =
+      typeof window !== 'undefined' && typeof (window as any).showDirectoryPicker === 'function';
+    let isEmbeddedIframe = false;
+    try {
+      isEmbeddedIframe = window.self !== window.top;
+    } catch {
+      isEmbeddedIframe = true;
+    }
+
+    // In embedded iframes or browsers without File System Access API, open the compatibility picker directly
+    if (!hasNativePicker || isEmbeddedIframe) {
+      openCompatibilityFolderPicker();
+      return;
+    }
+
+    // Synchronously pause local & sibling-tab workers BEFORE invoking showDirectoryPicker
+    // (no await before showDirectoryPicker so transient user activation is never lost)
+    isPickingFolderRef.current = true;
+    setIsPickingFolder(true);
+    dirIndexRef.current?.setPaused(true);
+    try {
+      channelRef.current?.postMessage({
+        type: 'PICKER_OPENING',
+        tabId: tabIdRef.current,
+        ts: Date.now(),
+      } satisfies MultiTabMessage);
+    } catch {
+      // Ignore broadcast errors
+    }
+
+    const startedAt = performance.now();
+    try {
+      const handle = await (window as any).showDirectoryPicker({ mode: 'read' });
+      await activateDirectoryHandle(handle);
+    } catch (err: any) {
+      const elapsed = performance.now() - startedAt;
+      const errName = err?.name || '';
+      const errMsg = String(err?.message || '');
+
+      const isPickerBusyOrBlocked =
+        errName === 'SecurityError' ||
+        errName === 'NotAllowedError' ||
+        errName === 'InvalidStateError' ||
+        /already active/i.test(errMsg);
+
+      // Chromium can reject showDirectoryPicker with an instant AbortError (<250ms) when
+      // switching tabs or when another tab's OS dialog contends with focus/occlusion checks.
+      const isInstantSyntheticAbort = errName === 'AbortError' && elapsed < 250;
+
+      if (isPickerBusyOrBlocked || isInstantSyntheticAbort) {
+        // Trigger compatibility folder picker immediately while transient user activation is still valid
+        openCompatibilityFolderPicker();
+      } else if (errName === 'AbortError') {
+        setFolderNotice({
+          message: 'No folder selected. If the dialog closed unexpectedly, try the compatibility picker.',
+          tone: 'info',
+          showFallbackBtn: true,
+        });
+      } else {
+        setFolderNotice({
+          message: `Could not open native picker (${errMsg || errName || 'unknown error'}). Use the compatibility picker instead.`,
+          tone: 'warning',
+          showFallbackBtn: true,
+        });
         console.error(err);
+      }
+    } finally {
+      isPickingFolderRef.current = false;
+      setIsPickingFolder(false);
+      dirIndexRef.current?.setPaused(false);
+      try {
+        channelRef.current?.postMessage({
+          type: 'PICKER_CLOSED',
+          tabId: tabIdRef.current,
+        } satisfies MultiTabMessage);
+      } catch {
+        // Ignore
       }
     }
   };
@@ -1672,7 +1855,7 @@ export default function App() {
       const newVal = fileNamesText ? fileNamesText + '\n' + splitLines : splitLines;
       changeFileNamesText(newVal);
     } catch (err) {
-      alert("Unable to read clipboard. Please ensure you have granted permission.");
+      showToast("Unable to read clipboard. Please ensure clipboard permission is granted.", "error");
     }
   };
 
@@ -1687,13 +1870,18 @@ export default function App() {
     try {
       const file = await handle.getFile();
       const url = URL.createObjectURL(file);
-      // Open in new tab rather than forcing download
-      window.open(url, '_blank');
+      const link = document.createElement('a');
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
       
       // Delay revocation to allow the new tab to load the blob
       setTimeout(() => URL.revokeObjectURL(url), 15000);
     } catch (error) {
-      alert("Failed to open file. Permissions may have been revoked.");
+      showToast("Failed to open file. Permissions may have been revoked.", "error");
       console.error(error);
     }
   };
@@ -1711,7 +1899,7 @@ export default function App() {
       const url = URL.createObjectURL(file);
       setPreviewModal({url: url + urlSuffix, file, quickPreview});
     } catch (error) {
-      alert("Failed to preview file.");
+      showToast("Failed to preview file.", "error");
     }
   };
 
@@ -1722,13 +1910,28 @@ export default function App() {
       return;
     }
     if (!dirHandle) {
-      alert("Please select a folder to search in.");
+      setFolderNotice({
+        message: 'Please select a target folder before starting a search.',
+        tone: 'warning',
+      });
       return;
+    }
+
+    if (dirHandle.kind === 'directory') {
+      const granted = await verifyFolderPermission(dirHandle, true);
+      if (!granted) {
+        setFolderNotice({
+          message: 'Folder permission was revoked. Please re-select the folder.',
+          tone: 'warning',
+          showFallbackBtn: true,
+        });
+        return;
+      }
     }
 
     const lines = fileNamesText.split('\n').map(l => l.trim()).filter(Boolean);
     if (lines.length === 0) {
-      alert("Please enter at least one file name to search.");
+      showToast("Please enter at least one file name to search.", "error");
       return;
     }
 
@@ -1750,21 +1953,17 @@ export default function App() {
     startTimeRef.current = performance.now();
     rafRef.current = requestAnimationFrame(updateTimer);
 
-    const searchSignature = `${lines.join('\n')}||${selectedExts.join(',')}`;
-    const isRepeatSameSearch = lastSearchSignatureRef.current === searchSignature;
-    lastSearchSignatureRef.current = searchSignature;
-
-    const { targetMap, dynamicMatchers } = compileQueryMatchers(
+    const querySpec = compileSerializableQuery(
       lines.map((query, idx) => ({ idx, query })),
       selectedExts
     );
 
     const originalQueries = [...lines];
-    // Re-index if repeating the exact same search (picks up newly added files on disk);
-    // otherwise reuse the hot pre-warmed / cached parallel directory index for instant lookups.
-    const index = ensureDirectoryIndex(dirHandle, isRepeatSameSearch);
+    // Always reuse the hot offline multi-worker directory index so repeat searches execute in milliseconds.
+    // Users can trigger a fresh disk rescan anytime via the Refresh button in Step 01.
+    const index = ensureDirectoryIndex(dirHandle, false, activeFolderKeyRef.current);
 
-    // Batched UI state updater (flushes at most every ~40ms to prevent React re-render thrashing)
+    // Batched UI state updater (flushes at most every ~35ms to prevent React re-render thrashing)
     const pendingRowUpdates = new Map<
       number,
       { matches: MatchData[]; detectedSize: string | null }
@@ -1813,12 +2012,12 @@ export default function App() {
         return;
       }
       if (flushTimer === null) {
-        flushTimer = setTimeout(flushUpdates, 40);
+        flushTimer = setTimeout(flushUpdates, 35);
       }
     };
 
-    // Concurrent metadata fetch pool (16 workers) running alongside directory streaming
-    const METADATA_CONCURRENCY = 16;
+    // High-throughput concurrent metadata & PDF sheet-size fetch pool (24 workers)
+    const METADATA_CONCURRENCY = 24;
     const seenPairs = new Set<string>();
     const fetchQueue: { fileEntry: IndexedFile; indices: number[] }[] = [];
     let activeMetaWorkers = 0;
@@ -1886,93 +2085,17 @@ export default function App() {
       }
     };
 
-    const scanBatch = (batch: IndexedFile[]) => {
-      if (searchIdRef.current !== currentSearchId) return;
-      for (const fileEntry of batch) {
-        let matched: number[] | Set<number> | null = null;
-        const exactHits = targetMap.get(fileEntry.lowerName);
-
-        if (exactHits && dynamicMatchers.length === 0) {
-          enqueueMatchedFile(fileEntry, exactHits);
-          continue;
-        }
-
-        if (exactHits) {
-          matched = new Set(exactHits);
-        }
-
-        if (dynamicMatchers.length > 0) {
-          for (const matcher of dynamicMatchers) {
-            if (matcher.test(fileEntry.name)) {
-              if (!matched) matched = new Set<number>();
-              (matched as Set<number>).add(matcher.idx);
-            }
-          }
-        }
-
-        if (matched) {
-          enqueueMatchedFile(fileEntry, matched);
-        }
-      }
-    };
-
     try {
-      if (index.isComplete) {
-        if (dynamicMatchers.length === 0) {
-          // Ultra-fast O(Q) hash lookup directly against the directory index
-          for (const [lowerKey, rowIndices] of targetMap.entries()) {
-            if (searchIdRef.current !== currentSearchId) break;
-            const hits = index.byLowerName.get(lowerKey);
-            if (hits) {
-              for (const fileEntry of hits) {
-                enqueueMatchedFile(fileEntry, rowIndices);
-              }
-            }
+      await index.search(
+        querySpec,
+        (hits: SearchMatchHit[]) => {
+          if (searchIdRef.current !== currentSearchId) return;
+          for (let i = 0; i < hits.length; i++) {
+            enqueueMatchedFile(hits[i].fileEntry, hits[i].rowIndices);
           }
-        } else {
-          // Scan in-memory index in chunks to keep UI responsive
-          const CHUNK = 4000;
-          for (let i = 0; i < index.files.length; i += CHUNK) {
-            if (searchIdRef.current !== currentSearchId) break;
-            scanBatch(index.files.slice(i, i + CHUNK));
-            if (i + CHUNK < index.files.length) {
-              await yieldToMain();
-            }
-          }
-        }
-      } else {
-        // Consume live parallel index stream without duplicating filesystem I/O
-        const snapshotLen = index.files.length;
-        const subscriber = (batch: IndexedFile[]) => scanBatch(batch);
-        index.subscribers.add(subscriber);
-
-        if (snapshotLen > 0) {
-          scanBatch(index.files.slice(0, snapshotLen));
-        }
-
-        // Wait until either indexing finishes or user cancels search
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          const finish = () => {
-            if (!settled) {
-              settled = true;
-              clearInterval(cancelPoll);
-              resolve();
-            }
-          };
-          const cancelPoll = setInterval(() => {
-            if (searchIdRef.current !== currentSearchId) finish();
-          }, 50);
-          index.promise.then(finish);
-        });
-
-        index.subscribers.delete(subscriber);
-
-        // Catch any edge files discovered right around subscription handoff
-        if (searchIdRef.current === currentSearchId && index.files.length > snapshotLen) {
-          scanBatch(index.files.slice(snapshotLen));
-        }
-      }
+        },
+        () => searchIdRef.current !== currentSearchId
+      );
 
       // Wait for all in-flight concurrent metadata & PDF size fetches to complete
       if (searchIdRef.current === currentSearchId && (fetchQueue.length > 0 || activeMetaWorkers > 0)) {
@@ -2259,12 +2382,25 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                  <input
+                    ref={fallbackFolderInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={handleFallbackFolderChange}
+                    {...({ webkitdirectory: '', directory: '' } as any)}
+                  />
                   <button
                     onClick={handleSelectFolder}
-                    className={`${getStyles(theme, 'btn')} h-10 px-4 inline-flex items-center justify-center gap-2 text-sm font-medium whitespace-nowrap shrink-0`}
+                    disabled={isPickingFolder}
+                    className={`${getStyles(theme, 'btn')} h-10 px-4 inline-flex items-center justify-center gap-2 text-sm font-medium whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-wait`}
                   >
-                    <FolderOpen size={17} />
-                    <span>Choose Folder</span>
+                    {isPickingFolder ? (
+                      <Loader2 size={17} className="animate-spin" />
+                    ) : (
+                      <FolderOpen size={17} />
+                    )}
+                    <span>{isPickingFolder ? 'Opening...' : 'Choose Folder'}</span>
                   </button>
 
                   <div
@@ -2287,25 +2423,44 @@ export default function App() {
                         >
                           /{dirHandle.name}
                         </span>
-                        <AnimatePresence>
-                          {copiedPath === `/${dirHandle.name}` && (
-                            <motion.div
-                              initial={{ opacity: 0, y: 4 }}
-                              animate={{ opacity: 1, y: 0 }}
-                              exit={{ opacity: 0, y: 4 }}
-                              transition={{ duration: 0.15 }}
-                              className={`shrink-0 px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap inline-flex items-center gap-1 ${
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <AnimatePresence>
+                            {copiedPath === `/${dirHandle.name}` && (
+                              <motion.div
+                                initial={{ opacity: 0, y: 4 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                exit={{ opacity: 0, y: 4 }}
+                                transition={{ duration: 0.15 }}
+                                className={`shrink-0 px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap inline-flex items-center gap-1 ${
+                                  theme === 'neon'
+                                    ? 'bg-cyan-400 text-[#041017]'
+                                    : theme === 'dark'
+                                    ? 'bg-[#e0b84c] text-[#090b0f]'
+                                    : 'bg-slate-900 text-white'
+                                }`}
+                              >
+                                <Check size={11} /> Copied
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+                          {dirHandle.kind === 'directory' && (
+                            <button
+                              type="button"
+                              onClick={handleRefreshFolderIndex}
+                              title="Rescan folder for newly added files"
+                              aria-label="Rescan folder"
+                              className={`p-1 rounded-lg transition-colors ${
                                 theme === 'neon'
-                                  ? 'bg-cyan-400 text-[#041017]'
+                                  ? 'text-cyan-300/70 hover:text-cyan-200 hover:bg-cyan-400/10'
                                   : theme === 'dark'
-                                  ? 'bg-[#e0b84c] text-[#090b0f]'
-                                  : 'bg-slate-900 text-white'
+                                  ? 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]'
+                                  : 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/60'
                               }`}
                             >
-                              <Check size={11} /> Copied
-                            </motion.div>
+                              <RefreshCw size={13} />
+                            </button>
                           )}
-                        </AnimatePresence>
+                        </div>
                       </div>
                     ) : (
                       <span className={`text-xs truncate ${getStyles(theme, 'textMuted')}`}>
@@ -2314,6 +2469,121 @@ export default function App() {
                     )}
                   </div>
                 </div>
+
+                {/* Non-blocking inline folder notice with 1-click compatibility picker escape hatch */}
+                <AnimatePresence>
+                  {folderNotice && (
+                    <motion.div
+                      initial={{ opacity: 0, y: -4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -4 }}
+                      transition={{ duration: 0.15 }}
+                      className={`px-3 py-2.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        folderNotice.tone === 'error'
+                          ? theme === 'neon'
+                            ? 'bg-rose-950/40 border-rose-400/35 text-rose-200'
+                            : theme === 'dark'
+                            ? 'bg-rose-500/10 border-rose-400/25 text-rose-200'
+                            : 'bg-rose-50 border-rose-200 text-rose-800'
+                          : folderNotice.tone === 'warning'
+                          ? theme === 'neon'
+                            ? 'bg-amber-950/40 border-amber-400/35 text-amber-200'
+                            : theme === 'dark'
+                            ? 'bg-amber-500/10 border-amber-400/25 text-amber-200'
+                            : 'bg-amber-50 border-amber-200 text-amber-800'
+                          : theme === 'neon'
+                          ? 'bg-cyan-950/40 border-cyan-400/25 text-cyan-200'
+                          : theme === 'dark'
+                          ? 'bg-white/[0.04] border-white/[0.1] text-zinc-300'
+                          : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <AlertCircle size={14} className="shrink-0 opacity-80" />
+                        <span className="leading-snug">{folderNotice.message}</span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {folderNotice.showFallbackBtn && (
+                          <button
+                            type="button"
+                            onClick={openCompatibilityFolderPicker}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                              theme === 'neon'
+                                ? 'border-cyan-400/40 bg-cyan-400/15 text-cyan-100 hover:bg-cyan-400/25'
+                                : theme === 'dark'
+                                ? 'border-[#e0b84c]/40 bg-[#e0b84c]/15 text-[#e0b84c] hover:bg-[#e0b84c]/25'
+                                : 'border-slate-300 bg-white text-slate-900 hover:bg-slate-100'
+                            }`}
+                          >
+                            Use compatibility picker
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setFolderNotice(null)}
+                          className="p-0.5 opacity-60 hover:opacity-100 transition-opacity"
+                          aria-label="Dismiss notice"
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                {/* Cross-tab recent folders (instant 1-click reuse without OS picker contention) */}
+                {recentFolders.length > 0 && (
+                  <div className="space-y-1.5 pt-0.5">
+                    <div className={`flex items-center gap-1.5 text-[11px] font-medium ${getStyles(theme, 'textMuted')}`}>
+                      <Clock size={11} />
+                      <span>Recent folders</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {recentFolders.map((entry) => {
+                        const isActive = dirHandle?.name === entry.name && dirHandle?.kind === 'directory';
+                        return (
+                          <div
+                            key={entry.key}
+                            onClick={() => handleSelectRecentFolder(entry)}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                handleSelectRecentFolder(entry);
+                              }
+                            }}
+                            title={`Switch to /${entry.name}`}
+                            className={`group inline-flex items-center gap-1.5 max-w-[180px] pl-2.5 pr-1.5 py-1 rounded-lg border text-xs font-mono cursor-pointer transition-all duration-150 ${
+                              isActive
+                                ? theme === 'neon'
+                                  ? 'bg-cyan-400/15 border-cyan-300/60 text-cyan-100'
+                                  : theme === 'dark'
+                                  ? 'bg-[#e0b84c]/15 border-[#e0b84c]/50 text-[#e0b84c]'
+                                  : 'bg-slate-900 text-white border-slate-900'
+                                : theme === 'neon'
+                                ? 'bg-[#05080f] border-cyan-400/20 text-cyan-200/80 hover:border-cyan-300/50 hover:text-cyan-50'
+                                : theme === 'dark'
+                                ? 'bg-white/[0.03] border-white/[0.08] text-zinc-300 hover:bg-white/[0.07] hover:text-white'
+                                : 'bg-slate-50 border-slate-200/90 text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                            }`}
+                          >
+                            <span className="truncate">/{entry.name}</span>
+                            <button
+                              type="button"
+                              onClick={(e) => handleRemoveRecentFolder(e, entry.key)}
+                              className="p-0.5 rounded opacity-50 hover:opacity-100 transition-opacity shrink-0"
+                              title="Remove from recent folders"
+                              aria-label={`Remove ${entry.name}`}
+                            >
+                              <X size={11} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Step 03: Refine Extensions */}
@@ -3123,6 +3393,53 @@ export default function App() {
                 </div>
               </div>
             </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Non-blocking Toast Notification (replaces process-modal window.alert across tabs) */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            transition={{ duration: 0.16 }}
+            role="status"
+            className={`fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-xl border shadow-lg text-xs font-medium flex items-center gap-2.5 ${
+              toast.tone === 'error'
+                ? theme === 'neon'
+                  ? 'bg-[#16080e] border-rose-400/50 text-rose-100'
+                  : theme === 'dark'
+                  ? 'bg-[#1d1216] border-rose-400/35 text-rose-100'
+                  : 'bg-rose-50 border-rose-200 text-rose-900'
+                : toast.tone === 'success'
+                ? theme === 'neon'
+                  ? 'bg-[#06181a] border-cyan-400/50 text-cyan-100'
+                  : theme === 'dark'
+                  ? 'bg-[#141a16] border-emerald-400/35 text-emerald-100'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : theme === 'neon'
+                ? 'bg-[#0a101d] border-cyan-400/40 text-cyan-100'
+                : theme === 'dark'
+                ? 'bg-[#181c24] border-white/15 text-zinc-100'
+                : 'bg-white border-slate-200 text-slate-900'
+            }`}
+          >
+            {toast.tone === 'success' ? (
+              <CheckCircle2 size={15} className="shrink-0 opacity-85" />
+            ) : (
+              <AlertCircle size={15} className="shrink-0 opacity-85" />
+            )}
+            <span className="leading-snug flex-1">{toast.message}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              className="p-0.5 opacity-60 hover:opacity-100 transition-opacity shrink-0"
+              aria-label="Close notification"
+            >
+              <X size={13} />
+            </button>
           </motion.div>
         )}
       </AnimatePresence>
