@@ -58,6 +58,8 @@ type ResultRow = {
   duplicates: number;
   matches: MatchData[];
   sheetSize: string;
+  foundInSecondary?: boolean;
+  secondaryFolderName?: string;
 };
 
 // Cohesive 3-theme design token helper
@@ -573,13 +575,19 @@ const ResultRowItem = React.memo(({
   };
 
   const isSelected = selectedRows?.has(row.id);
+  const isSecondaryFound = Boolean(row.foundInSecondary && row.status === 'Found');
 
-  const rowHoverBg =
-    theme === 'neon'
-      ? 'hover:bg-cyan-400/[0.06]'
+  const rowHoverBg = isSecondaryFound && !isSelected
+    ? theme === 'neon'
+      ? 'hover:bg-emerald-400/[0.13]'
       : theme === 'dark'
-      ? 'hover:bg-white/[0.03]'
-      : 'hover:bg-slate-50/90';
+      ? 'hover:bg-emerald-500/[0.12]'
+      : 'hover:bg-emerald-50/95'
+    : theme === 'neon'
+    ? 'hover:bg-cyan-400/[0.06]'
+    : theme === 'dark'
+    ? 'hover:bg-white/[0.03]'
+    : 'hover:bg-slate-50/90';
 
   const rowSelectedBg =
     theme === 'neon'
@@ -587,6 +595,20 @@ const ResultRowItem = React.memo(({
       : theme === 'dark'
       ? 'bg-[#e0b84c]/[0.06]'
       : 'bg-blue-50/50';
+
+  const rowSecondaryBg =
+    theme === 'neon'
+      ? 'bg-emerald-400/[0.08] shadow-[inset_3px_0_0_rgba(52,211,153,0.65)]'
+      : theme === 'dark'
+      ? 'bg-emerald-500/[0.08] shadow-[inset_3px_0_0_rgba(52,211,153,0.55)]'
+      : 'bg-emerald-50/65 shadow-[inset_3px_0_0_rgba(16,185,129,0.55)]';
+
+  const rowSecondaryAccentOnly =
+    theme === 'neon'
+      ? 'shadow-[inset_3px_0_0_rgba(52,211,153,0.75)]'
+      : theme === 'dark'
+      ? 'shadow-[inset_3px_0_0_rgba(52,211,153,0.65)]'
+      : 'shadow-[inset_3px_0_0_rgba(16,185,129,0.65)]';
 
   const actionIconBtn =
     theme === 'neon'
@@ -606,7 +628,13 @@ const ResultRowItem = React.memo(({
         onDragOver={(e: any) => handleDragOver(e, row.id)}
         onDrop={(e: any) => handleDrop(e, row.id)}
         onDragEnd={handleDragEnd}
-        className={`${getStyles(theme, 'tableBorder')} ${isSelected ? rowSelectedBg : ''} ${rowHoverBg} transition-colors duration-150 ${
+        className={`${getStyles(theme, 'tableBorder')} ${
+          isSelected
+            ? `${rowSelectedBg} ${isSecondaryFound ? rowSecondaryAccentOnly : ''}`
+            : isSecondaryFound
+            ? rowSecondaryBg
+            : ''
+        } ${rowHoverBg} transition-colors duration-150 ${
           draggedRowId === row.id ? 'opacity-40' : ''
         } ${
           dragOverRowId === row.id
@@ -691,6 +719,11 @@ const ResultRowItem = React.memo(({
         <td className="py-3 px-3 whitespace-nowrap">
           {row.status === 'Found' && (
             <span
+              title={
+                isSecondaryFound && row.secondaryFolderName
+                  ? `Found in /${row.secondaryFolderName}`
+                  : undefined
+              }
               className={`inline-flex items-center gap-1.5 text-[13px] font-medium ${
                 theme === 'neon'
                   ? 'text-emerald-400'
@@ -1018,10 +1051,25 @@ export default function App() {
     tone: 'info' | 'success' | 'error';
   } | null>(null);
 
+  // Secondary ("Still Not Found?") recovery folder search state
+  const [secondaryDirHandle, setSecondaryDirHandle] = useState<any | null>(null);
+  const [isPickingSecondaryFolder, setIsPickingSecondaryFolder] = useState(false);
+  const [isSecondarySearching, setIsSecondarySearching] = useState(false);
+  const [secondaryNotice, setSecondaryNotice] = useState<{
+    message: string;
+    tone: 'info' | 'warning' | 'error';
+    showFallbackBtn?: boolean;
+  } | null>(null);
+
   const tabIdRef = useRef<string>(getTabIdentity().tabId);
   const channelRef = useRef<BroadcastChannel | null>(null);
   const isPickingFolderRef = useRef<boolean>(false);
   const fallbackFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const secondaryFallbackInputRef = useRef<HTMLInputElement | null>(null);
+  const secondaryDirIndexRef = useRef<ParallelDirectoryIndex | null>(null);
+  const secondaryFolderKeyRef = useRef<string | null>(null);
+  const secondaryPreIndexTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const secondarySearchIdRef = useRef<number>(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pauseSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1328,6 +1376,8 @@ export default function App() {
         status: 'Searching...',
         matches: [],
         duplicates: 0,
+        foundInSecondary: false,
+        secondaryFolderName: undefined,
       };
       return next;
     });
@@ -1546,9 +1596,11 @@ export default function App() {
         if (msg.type === 'PICKER_OPENING') {
           // Pause background directory indexing across all workers while another tab holds Chromium's OS picker
           dirIndexRef.current?.setPaused(true);
+          secondaryDirIndexRef.current?.setPaused(true);
           if (pauseSafetyTimerRef.current) clearTimeout(pauseSafetyTimerRef.current);
           pauseSafetyTimerRef.current = setTimeout(() => {
             dirIndexRef.current?.setPaused(false);
+            secondaryDirIndexRef.current?.setPaused(false);
           }, 20000);
         } else if (msg.type === 'PICKER_CLOSED') {
           if (pauseSafetyTimerRef.current) {
@@ -1556,6 +1608,7 @@ export default function App() {
             pauseSafetyTimerRef.current = null;
           }
           dirIndexRef.current?.setPaused(false);
+          secondaryDirIndexRef.current?.setPaused(false);
         } else if (msg.type === 'FOLDERS_UPDATED') {
           loadRecentFolders().then((list) => {
             if (active) setRecentFolders(list);
@@ -1565,9 +1618,14 @@ export default function App() {
     }
 
     const handleVisibilityChange = () => {
+      const targetConcurrency = document.hidden ? 4 : 16;
       const idx = dirIndexRef.current;
       if (idx && !idx.isComplete) {
-        idx.setConcurrency(document.hidden ? 4 : 16);
+        idx.setConcurrency(targetConcurrency);
+      }
+      const secIdx = secondaryDirIndexRef.current;
+      if (secIdx && !secIdx.isComplete) {
+        secIdx.setConcurrency(targetConcurrency);
       }
     };
 
@@ -1580,6 +1638,7 @@ export default function App() {
         }
       }
       dirIndexRef.current?.terminate();
+      secondaryDirIndexRef.current?.terminate();
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -1590,6 +1649,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       if (preIndexTimerRef.current) clearTimeout(preIndexTimerRef.current);
+      if (secondaryPreIndexTimerRef.current) clearTimeout(secondaryPreIndexTimerRef.current);
       if (pauseSafetyTimerRef.current) clearTimeout(pauseSafetyTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (isPickingFolderRef.current) {
@@ -1600,6 +1660,7 @@ export default function App() {
         }
       }
       dirIndexRef.current?.terminate();
+      secondaryDirIndexRef.current?.terminate();
       channel?.close();
       channelRef.current = null;
     };
@@ -1785,6 +1846,7 @@ export default function App() {
     isPickingFolderRef.current = true;
     setIsPickingFolder(true);
     dirIndexRef.current?.setPaused(true);
+    secondaryDirIndexRef.current?.setPaused(true);
     try {
       channelRef.current?.postMessage({
         type: 'PICKER_OPENING',
@@ -1835,6 +1897,7 @@ export default function App() {
       isPickingFolderRef.current = false;
       setIsPickingFolder(false);
       dirIndexRef.current?.setPaused(false);
+      secondaryDirIndexRef.current?.setPaused(false);
       try {
         channelRef.current?.postMessage({
           type: 'PICKER_CLOSED',
@@ -1842,6 +1905,441 @@ export default function App() {
         } satisfies MultiTabMessage);
       } catch {
         // Ignore
+      }
+    }
+  };
+
+  // Secondary ("Still Not Found?") folder index, picker & targeted missing-file search
+  const ensureSecondaryDirectoryIndex = useCallback(
+    (handle: any, forceRefresh = false, offlineKey?: string | null): ParallelDirectoryIndex => {
+      if (secondaryPreIndexTimerRef.current) {
+        clearTimeout(secondaryPreIndexTimerRef.current);
+        secondaryPreIndexTimerRef.current = null;
+      }
+      const existing = secondaryDirIndexRef.current;
+      const isVirtual = handle?.kind === 'virtual-directory';
+      if (
+        (!forceRefresh || isVirtual) &&
+        existing &&
+        existing.dirHandle === handle &&
+        !existing.cancelled
+      ) {
+        return existing;
+      }
+      if (existing) {
+        existing.terminate();
+      }
+      const initialConcurrencyPerWorker =
+        typeof document !== 'undefined' && document.hidden ? 4 : 16;
+      const fresh = createParallelDirectoryIndex(handle, {
+        offlineCacheKey: offlineKey ?? secondaryFolderKeyRef.current,
+        initialConcurrencyPerWorker,
+      });
+      secondaryDirIndexRef.current = fresh;
+      return fresh;
+    },
+    []
+  );
+
+  const activateSecondaryDirectoryHandle = useCallback(
+    async (handle: any) => {
+      if (secondaryPreIndexTimerRef.current) {
+        clearTimeout(secondaryPreIndexTimerRef.current);
+        secondaryPreIndexTimerRef.current = null;
+      }
+      if (secondaryDirIndexRef.current && secondaryDirIndexRef.current.dirHandle !== handle) {
+        secondaryDirIndexRef.current.terminate();
+        secondaryDirIndexRef.current = null;
+      }
+
+      setSecondaryDirHandle(handle);
+      setSecondaryNotice(null);
+
+      if (handle?.kind === 'virtual-directory') {
+        secondaryFolderKeyRef.current = null;
+        secondaryDirIndexRef.current = createVirtualDirectoryIndex(handle as VirtualDirHandle);
+        return;
+      }
+
+      let resolvedKey: string | null = null;
+      try {
+        const updated = await saveRecentFolder(handle);
+        setRecentFolders(updated);
+        resolvedKey = updated[0]?.key || null;
+        channelRef.current?.postMessage({
+          type: 'FOLDERS_UPDATED',
+          tabId: tabIdRef.current,
+        } satisfies MultiTabMessage);
+      } catch {
+        // Ignore IndexedDB errors
+      }
+
+      secondaryFolderKeyRef.current = resolvedKey;
+
+      // Pre-index the newly chosen secondary folder in parallel off the main thread
+      secondaryPreIndexTimerRef.current = setTimeout(() => {
+        ensureSecondaryDirectoryIndex(handle, false, resolvedKey);
+      }, 200);
+    },
+    [ensureSecondaryDirectoryIndex]
+  );
+
+  const openSecondaryCompatibilityPicker = useCallback(() => {
+    const input = secondaryFallbackInputRef.current;
+    if (!input) return;
+    input.value = '';
+    setSecondaryNotice(null);
+    input.click();
+  }, []);
+
+  const handleSecondaryFallbackChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const fileList = e.target.files;
+      if (!fileList || fileList.length === 0) return;
+      const files = Array.from(fileList) as File[];
+      const firstRel = (files[0] as any).webkitRelativePath as string | undefined;
+      const folderName =
+        firstRel && firstRel.includes('/')
+          ? firstRel.slice(0, firstRel.indexOf('/'))
+          : 'Selected Folder';
+
+      const virtualHandle: VirtualDirHandle = {
+        kind: 'virtual-directory',
+        name: folderName,
+        files,
+      };
+      void activateSecondaryDirectoryHandle(virtualHandle);
+      e.target.value = '';
+    },
+    [activateSecondaryDirectoryHandle]
+  );
+
+  const handleSelectSecondaryFolder = async () => {
+    if (isPickingFolderRef.current) return;
+
+    setSecondaryNotice(null);
+
+    const hasNativePicker =
+      typeof window !== 'undefined' && typeof (window as any).showDirectoryPicker === 'function';
+    let isEmbeddedIframe = false;
+    try {
+      isEmbeddedIframe = window.self !== window.top;
+    } catch {
+      isEmbeddedIframe = true;
+    }
+
+    if (!hasNativePicker || isEmbeddedIframe) {
+      openSecondaryCompatibilityPicker();
+      return;
+    }
+
+    isPickingFolderRef.current = true;
+    setIsPickingSecondaryFolder(true);
+    dirIndexRef.current?.setPaused(true);
+    secondaryDirIndexRef.current?.setPaused(true);
+    try {
+      channelRef.current?.postMessage({
+        type: 'PICKER_OPENING',
+        tabId: tabIdRef.current,
+        ts: Date.now(),
+      } satisfies MultiTabMessage);
+    } catch {
+      // Ignore
+    }
+
+    const startedAt = performance.now();
+    try {
+      const handle = await (window as any).showDirectoryPicker({ mode: 'read' });
+      await activateSecondaryDirectoryHandle(handle);
+    } catch (err: any) {
+      const elapsed = performance.now() - startedAt;
+      const errName = err?.name || '';
+      const errMsg = String(err?.message || '');
+
+      const isPickerBusyOrBlocked =
+        errName === 'SecurityError' ||
+        errName === 'NotAllowedError' ||
+        errName === 'InvalidStateError' ||
+        /already active/i.test(errMsg);
+
+      const isInstantSyntheticAbort = errName === 'AbortError' && elapsed < 250;
+
+      if (isPickerBusyOrBlocked || isInstantSyntheticAbort) {
+        openSecondaryCompatibilityPicker();
+      } else if (errName === 'AbortError') {
+        setSecondaryNotice({
+          message: 'No folder selected. If the dialog closed unexpectedly, try the compatibility picker.',
+          tone: 'info',
+          showFallbackBtn: true,
+        });
+      } else {
+        setSecondaryNotice({
+          message: `Could not open native picker (${errMsg || errName || 'unknown error'}). Use the compatibility picker instead.`,
+          tone: 'warning',
+          showFallbackBtn: true,
+        });
+        console.error(err);
+      }
+    } finally {
+      isPickingFolderRef.current = false;
+      setIsPickingSecondaryFolder(false);
+      dirIndexRef.current?.setPaused(false);
+      secondaryDirIndexRef.current?.setPaused(false);
+      try {
+        channelRef.current?.postMessage({
+          type: 'PICKER_CLOSED',
+          tabId: tabIdRef.current,
+        } satisfies MultiTabMessage);
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  const executeSecondarySearch = async () => {
+    if (isSecondarySearching) {
+      secondarySearchIdRef.current = 0;
+      setIsSecondarySearching(false);
+      return;
+    }
+
+    if (!secondaryDirHandle) {
+      setSecondaryNotice({
+        message: 'Please select a folder to search missing files in.',
+        tone: 'warning',
+      });
+      return;
+    }
+
+    if (secondaryDirHandle.kind === 'directory') {
+      const granted = await verifyFolderPermission(secondaryDirHandle, true);
+      if (!granted) {
+        setSecondaryNotice({
+          message: 'Folder permission was revoked. Please select the folder again.',
+          tone: 'warning',
+          showFallbackBtn: true,
+        });
+        return;
+      }
+    }
+
+    // Target ONLY rows currently marked as Not Found (keeping all Found rows untouched)
+    const missingRows: ResultRow[] = results.filter(
+      (r: ResultRow) => r.status === 'File Not Found' && r.matches.length === 0
+    );
+    if (missingRows.length === 0) {
+      showToast('All files in the table are already found.', 'info');
+      return;
+    }
+
+    const missingQueryById = new Map<number, string>();
+    const missingTargets: { idx: number; query: string }[] = [];
+    for (const r of missingRows) {
+      missingQueryById.set(r.id, r.query);
+      missingTargets.push({ idx: r.id, query: r.query });
+    }
+
+    // Mark only targeted missing rows as Searching...
+    setResults((prev: ResultRow[]) =>
+      prev.map((row) =>
+        missingQueryById.has(row.id) && row.query === missingQueryById.get(row.id)
+          ? { ...row, status: 'Searching...' as const }
+          : row
+      )
+    );
+
+    const currentSecSearchId = Date.now();
+    secondarySearchIdRef.current = currentSecSearchId;
+    setIsSecondarySearching(true);
+    setSecondaryNotice(null);
+
+    const querySpec = compileSerializableQuery(missingTargets, selectedExts);
+    const index = ensureSecondaryDirectoryIndex(
+      secondaryDirHandle,
+      false,
+      secondaryFolderKeyRef.current
+    );
+    const secondaryFolderLabel: string = secondaryDirHandle.name || 'Selected Folder';
+
+    const pendingRowUpdates = new Map<
+      number,
+      { matches: MatchData[]; detectedSize: string | null }
+    >();
+    const recoveredIds = new Set<number>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let hasFlushedFirst = false;
+
+    const flushUpdates = () => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (pendingRowUpdates.size === 0) return;
+
+      const batchSnapshot = new Map(pendingRowUpdates);
+      pendingRowUpdates.clear();
+
+      setResults((prev: ResultRow[]) => {
+        let changed = false;
+        const next = prev.map((row) => {
+          const update = batchSnapshot.get(row.id);
+          if (!update || row.query !== missingQueryById.get(row.id)) {
+            return row;
+          }
+          const merged = [...row.matches, ...update.matches];
+          merged.sort((a, b) => b.lastModified - a.lastModified);
+          changed = true;
+          return {
+            ...row,
+            status: 'Found' as const,
+            matches: merged,
+            duplicates: merged.length,
+            sheetSize:
+              update.detectedSize && row.sheetSize === 'A4'
+                ? update.detectedSize
+                : row.sheetSize,
+            foundInSecondary: true,
+            secondaryFolderName: secondaryFolderLabel,
+          };
+        });
+        return changed ? next : prev;
+      });
+    };
+
+    const scheduleFlush = () => {
+      if (!hasFlushedFirst) {
+        hasFlushedFirst = true;
+        flushUpdates();
+        return;
+      }
+      if (flushTimer === null) {
+        flushTimer = setTimeout(flushUpdates, 35);
+      }
+    };
+
+    const METADATA_CONCURRENCY = 24;
+    const seenPairs = new Set<string>();
+    const fetchQueue: { fileEntry: IndexedFile; rowIds: number[] }[] = [];
+    let activeMetaWorkers = 0;
+    const idleResolvers: (() => void)[] = [];
+
+    const checkMetaIdle = () => {
+      if (fetchQueue.length === 0 && activeMetaWorkers === 0) {
+        while (idleResolvers.length > 0) {
+          idleResolvers.pop()?.();
+        }
+      }
+    };
+
+    const pumpMetaWorkers = () => {
+      while (activeMetaWorkers < METADATA_CONCURRENCY && fetchQueue.length > 0) {
+        if (secondarySearchIdRef.current !== currentSecSearchId) {
+          fetchQueue.length = 0;
+          checkMetaIdle();
+          return;
+        }
+        const job = fetchQueue.shift()!;
+        activeMetaWorkers++;
+        fetchFileMetaFast(job.fileEntry, index)
+          .then((meta) => {
+            if (secondarySearchIdRef.current !== currentSecSearchId) return;
+            const matchData: MatchData = {
+              handle: job.fileEntry.handle,
+              path: job.fileEntry.path,
+              lastModified: meta.lastModified,
+              size: meta.size,
+            };
+            for (const rowId of job.rowIds) {
+              recoveredIds.add(rowId);
+              let entry = pendingRowUpdates.get(rowId);
+              if (!entry) {
+                entry = { matches: [], detectedSize: null };
+                pendingRowUpdates.set(rowId, entry);
+              }
+              entry.matches.push(matchData);
+              if (meta.sheetSize && (!entry.detectedSize || entry.detectedSize === 'A4')) {
+                entry.detectedSize = meta.sheetSize;
+              }
+            }
+            scheduleFlush();
+          })
+          .finally(() => {
+            activeMetaWorkers--;
+            pumpMetaWorkers();
+            checkMetaIdle();
+          });
+      }
+    };
+
+    const enqueueMatchedFile = (fileEntry: IndexedFile, rawRowIds: Iterable<number>) => {
+      const rowIds: number[] = [];
+      for (const rowId of rawRowIds) {
+        if (!missingQueryById.has(rowId)) continue;
+        const pairKey = `${rowId}:${fileEntry.path}`;
+        if (!seenPairs.has(pairKey)) {
+          seenPairs.add(pairKey);
+          rowIds.push(rowId);
+        }
+      }
+      if (rowIds.length > 0) {
+        fetchQueue.push({ fileEntry, rowIds });
+        pumpMetaWorkers();
+      }
+    };
+
+    try {
+      await index.search(
+        querySpec,
+        (hits: SearchMatchHit[]) => {
+          if (secondarySearchIdRef.current !== currentSecSearchId) return;
+          for (let i = 0; i < hits.length; i++) {
+            enqueueMatchedFile(hits[i].fileEntry, hits[i].rowIndices);
+          }
+        },
+        () => secondarySearchIdRef.current !== currentSecSearchId
+      );
+
+      if (
+        secondarySearchIdRef.current === currentSecSearchId &&
+        (fetchQueue.length > 0 || activeMetaWorkers > 0)
+      ) {
+        await new Promise<void>((resolve) => {
+          idleResolvers.push(resolve);
+          checkMetaIdle();
+        });
+      }
+    } catch (err) {
+      console.error('Secondary search error', err);
+    }
+
+    flushUpdates();
+
+    // Restore still-unfound targeted rows back to File Not Found; keep all other rows untouched
+    setResults((prev: ResultRow[]) =>
+      prev.map((row) => {
+        if (
+          missingQueryById.has(row.id) &&
+          row.query === missingQueryById.get(row.id) &&
+          row.status === 'Searching...'
+        ) {
+          return { ...row, status: 'File Not Found' as const };
+        }
+        return row;
+      })
+    );
+
+    setIsSecondarySearching(false);
+    if (secondarySearchIdRef.current === currentSecSearchId) {
+      secondarySearchIdRef.current = 0;
+      if (recoveredIds.size > 0) {
+        showToast(
+          `Found ${recoveredIds.size} previously missing ${
+            recoveredIds.size === 1 ? 'file' : 'files'
+          } in /${secondaryFolderLabel}.`,
+          'success'
+        );
+      } else {
+        showToast(`No missing files found in /${secondaryFolderLabel}.`, 'info');
       }
     }
   };
@@ -1935,13 +2433,28 @@ export default function App() {
       return;
     }
 
+    // Reset any active secondary recovery search when starting a new initial search
+    if (secondaryPreIndexTimerRef.current) {
+      clearTimeout(secondaryPreIndexTimerRef.current);
+      secondaryPreIndexTimerRef.current = null;
+    }
+    secondarySearchIdRef.current = 0;
+    setIsSecondarySearching(false);
+    setSecondaryNotice(null);
+    if (secondaryDirIndexRef.current) {
+      secondaryDirIndexRef.current.terminate();
+      secondaryDirIndexRef.current = null;
+    }
+    setSecondaryDirHandle(null);
+
     const newResults: ResultRow[] = lines.map((name, idx) => ({
       id: idx,
       query: name,
       status: 'Searching...' as const,
       duplicates: 0,
       matches: [],
-      sheetSize: 'A4'
+      sheetSize: 'A4',
+      foundInSecondary: false,
     }));
 
     setResults(newResults);
@@ -3202,6 +3715,179 @@ export default function App() {
                 </tbody>
               </table>
             </div>
+          </motion.section>
+        )}
+
+        {/* Secondary Recovery Search ("Still Not Found?") — shown after initial search if any files remain Not Found */}
+        {results.length > 0 && !isSearching && (notFoundCount > 0 || isSecondarySearching) && (
+          <motion.section
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.18 }}
+            className={`${getStyles(theme, 'panel')} px-6 py-4 space-y-3`}
+            aria-label="Search Missing Files in Another Folder"
+          >
+            <input
+              ref={secondaryFallbackInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={handleSecondaryFallbackChange}
+              {...({ webkitdirectory: '', directory: '' } as any)}
+            />
+
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex items-center flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={handleSelectSecondaryFolder}
+                  disabled={isPickingSecondaryFolder || isSecondarySearching}
+                  className={`${getStyles(theme, 'btn')} h-10 px-4 inline-flex items-center justify-center gap-2 text-sm font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-wait`}
+                >
+                  {isPickingSecondaryFolder ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : (
+                    <FolderOpen size={16} />
+                  )}
+                  <span>{isPickingSecondaryFolder ? 'Opening...' : 'Still Not Found?'}</span>
+                </button>
+                <span className={`text-xs ${getStyles(theme, 'textMuted')}`}>
+                  {isSecondarySearching
+                    ? 'Searching missing files in selected folder...'
+                    : `${notFoundCount} ${notFoundCount === 1 ? 'file' : 'files'} not found — pick another folder to search only missing items.`}
+                </span>
+              </div>
+
+              {secondaryDirHandle && (
+                <div className="flex items-center gap-2 min-w-0 md:max-w-md w-full md:w-auto">
+                  <div
+                    className={`flex-1 min-w-0 h-10 px-3.5 rounded-xl border flex items-center justify-between gap-2 ${
+                      theme === 'neon'
+                        ? 'bg-[#05080f] border-cyan-400/20'
+                        : theme === 'dark'
+                        ? 'bg-[#0b0e14] border-white/[0.08]'
+                        : 'bg-slate-50/80 border-slate-200/80'
+                    }`}
+                  >
+                    <span
+                      onClick={() => handleCopyPath(`/${secondaryDirHandle.name}`)}
+                      className={`font-mono text-xs font-medium max-w-full truncate cursor-pointer hover:opacity-75 transition-opacity ${
+                        theme === 'neon' ? 'text-cyan-300' : getStyles(theme, 'text')
+                      }`}
+                      title={`/${secondaryDirHandle.name} (click to copy)`}
+                    >
+                      /{secondaryDirHandle.name}
+                    </span>
+                    <AnimatePresence>
+                      {copiedPath === `/${secondaryDirHandle.name}` && (
+                        <motion.div
+                          initial={{ opacity: 0, y: 4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: 4 }}
+                          transition={{ duration: 0.15 }}
+                          className={`shrink-0 px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap inline-flex items-center gap-1 ${
+                            theme === 'neon'
+                              ? 'bg-cyan-400 text-[#041017]'
+                              : theme === 'dark'
+                              ? 'bg-[#e0b84c] text-[#090b0f]'
+                              : 'bg-slate-900 text-white'
+                          }`}
+                        >
+                          <Check size={11} /> Copied
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={executeSecondarySearch}
+                    title={
+                      isSecondarySearching
+                        ? 'Stop secondary search'
+                        : 'Search Not Found files in this folder'
+                    }
+                    aria-label={
+                      isSecondarySearching
+                        ? 'Stop secondary search'
+                        : 'Search Not Found files in selected folder'
+                    }
+                    className={`h-10 w-10 inline-flex items-center justify-center shrink-0 cursor-pointer ${
+                      isSecondarySearching
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white border border-rose-500 rounded-xl shadow-[0_6px_16px_-6px_rgba(225,29,72,0.55)] transition-all duration-150'
+                        : getStyles(theme, 'btnPrimary')
+                    }`}
+                  >
+                    {isSecondarySearching ? (
+                      <Loader2 size={17} className="animate-spin" />
+                    ) : (
+                      <Search size={17} />
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Non-blocking inline notice for secondary folder picker */}
+            <AnimatePresence>
+              {secondaryNotice && (
+                <motion.div
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.15 }}
+                  className={`px-3 py-2.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                    secondaryNotice.tone === 'error'
+                      ? theme === 'neon'
+                        ? 'bg-rose-950/40 border-rose-400/35 text-rose-200'
+                        : theme === 'dark'
+                        ? 'bg-rose-500/10 border-rose-400/25 text-rose-200'
+                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                      : secondaryNotice.tone === 'warning'
+                      ? theme === 'neon'
+                        ? 'bg-amber-950/40 border-amber-400/35 text-amber-200'
+                        : theme === 'dark'
+                        ? 'bg-amber-500/10 border-amber-400/25 text-amber-200'
+                        : 'bg-amber-50 border-amber-200 text-amber-800'
+                      : theme === 'neon'
+                      ? 'bg-cyan-950/40 border-cyan-400/25 text-cyan-200'
+                      : theme === 'dark'
+                      ? 'bg-white/[0.04] border-white/[0.1] text-zinc-300'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <AlertCircle size={14} className="shrink-0 opacity-80" />
+                    <span className="leading-snug">{secondaryNotice.message}</span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {secondaryNotice.showFallbackBtn && (
+                      <button
+                        type="button"
+                        onClick={openSecondaryCompatibilityPicker}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                          theme === 'neon'
+                            ? 'border-cyan-400/40 bg-cyan-400/15 text-cyan-100 hover:bg-cyan-400/25'
+                            : theme === 'dark'
+                            ? 'border-[#e0b84c]/40 bg-[#e0b84c]/15 text-[#e0b84c] hover:bg-[#e0b84c]/25'
+                            : 'border-slate-300 bg-white text-slate-900 hover:bg-slate-100'
+                        }`}
+                      >
+                        Use compatibility picker
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSecondaryNotice(null)}
+                      className="p-0.5 opacity-60 hover:opacity-100 transition-opacity"
+                      aria-label="Dismiss notice"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </motion.section>
         )}
       </main>
